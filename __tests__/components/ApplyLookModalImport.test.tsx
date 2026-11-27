@@ -10,6 +10,9 @@ import { focusDesktopNode } from '../../src/components/modals/focusDesktopNode';
 jest.mock('../../src/lib/look/importAlbumPreset', () => ({
   importAlbumPreset: jest.fn(),
 }));
+jest.mock('../../src/lib/look/removeAlbumPreset', () => ({
+  removeAlbumPreset: jest.fn(),
+}));
 jest.mock('../../src/lib/observability/reportError', () => ({
   reportError: jest.fn(),
 }));

@@ -7,10 +7,14 @@ import { LookCompareToggle } from '../../src/components/look/LookCompareToggle';
 import { ApplyLookModal } from '../../src/components/modals/ApplyLookModal';
 import { ApplyLookScopeModal } from '../../src/components/modals/ApplyLookScopeModal';
 import IconClose from '../../src/assets/images/icon_close.svg';
+import { colors } from '../../src/lib/ui/colors';
 import { fonts, interSemiBoldStyle } from '../../src/lib/ui/typography';
 
 jest.mock('../../src/lib/look/importAlbumPreset', () => ({
   importAlbumPreset: jest.fn(),
+}));
+jest.mock('../../src/lib/look/removeAlbumPreset', () => ({
+  removeAlbumPreset: jest.fn(),
 }));
 
 jest.mock('../../src/components/modals/focusDesktopNode', () => ({
@@ -133,6 +137,17 @@ describe('look modals to Figma', () => {
     expect(beforeChip.borderWidth).toBe(1);
     expect(afterChip.borderWidth).toBe(1);
     expect(beforeChip.paddingHorizontal).toBe(10);
+  });
+
+  it('toggle: scrim behind both chips keeps Before readable on light bars', () => {
+    const { renderer } = render(<LookCompareToggle showAfter onChange={jest.fn()} />);
+    const row = getByLabel(renderer, 'Compare before and after');
+    expect(styleOf(row as unknown as Styled)).toMatchObject({
+      backgroundColor: colors.photoControlScrim,
+    });
+    const beforeChip = styleOf(textNode(renderer, 'Before').parent as unknown as Styled);
+    expect(beforeChip.borderColor).toBe('transparent');
+    expect(beforeChip.backgroundColor).toBeUndefined();
   });
 
   it('picker: preview and tiles use ContainedLookImage after layout (no stretch squash)', () => {

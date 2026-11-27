@@ -46,6 +46,7 @@ export const colors = {
   // UI
   badge: '#FFFFFF99',
   modalOverlay: 'rgba(0,0,0,0.7)',
+  photoControlScrim: 'rgba(19,20,21,0.4)',
   progressTrack: '#E0E0E0',
   radioEmpty: '#AAAAAA',
 } as const;

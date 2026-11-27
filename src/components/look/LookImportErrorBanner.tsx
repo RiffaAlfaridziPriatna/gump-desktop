@@ -5,7 +5,7 @@ import { useEffect } from 'react';
 import { AccessibilityInfo, StyleSheet, Text, View } from 'react-native';
 import IconError from '../../assets/images/icon_error_info.svg';
 
-export type LookImportError = ParseFailure['reason'];
+export type LookImportError = ParseFailure['reason'] | 'removeFailed';
 
 /** One failed import. The parent bumps `id` per failure so a repeat of the same reason is announced again. */
 export type LookImportFailure = { reason: LookImportError; id: number };
@@ -17,6 +17,7 @@ type LookImportErrorBannerProps = {
 const MESSAGES: Record<LookImportError, string> = {
   unsupported: "Unsupported file format. Your album look hasn't changed.",
   unreadable: "This file can't be read. Your album look hasn't changed.",
+  removeFailed: "Couldn't remove the preset. It's still on this album.",
 };
 
 export function LookImportErrorBanner({ error }: LookImportErrorBannerProps) {

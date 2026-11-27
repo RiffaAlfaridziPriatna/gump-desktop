@@ -6,6 +6,7 @@ import {
 } from '@components/look/LookImportErrorBanner';
 import { LookPickerTiles } from '@components/look/LookPickerTiles';
 import { focusDesktopNode } from '@components/modals/focusDesktopNode';
+import { useRemovePresetAction } from '@hooks/useRemovePresetAction';
 import { hasBakeableLook } from '@lib/look/bakeLook';
 import { getLookLabel, LOOK_CATALOG } from '@lib/look/lookCatalog';
 import type { CustomLook, LookId } from '@lib/look/types';
@@ -30,6 +31,7 @@ type LookPickerBodyProps = {
   customLook?: CustomLook | null;
   importError?: LookImportFailure | null;
   onUploadPreset?: () => void;
+  onRemovePreset?: () => Promise<boolean>;
   onSelectLook: (lookId: LookId) => void;
   onShowAfterChange: (showAfter: boolean) => void;
 };
@@ -60,6 +62,7 @@ export function LookPickerBody({
   customLook,
   importError,
   onUploadPreset,
+  onRemovePreset,
   onSelectLook,
   onShowAfterChange,
 }: LookPickerBodyProps) {
@@ -145,6 +148,17 @@ export function LookPickerBody({
       `${getLookLabel('custom', customName)} preset added and selected`,
     );
   }, [visible, selectedLookId, customRevision, customName]);
+
+  const handlePresetRemoved = useCallback(() => {
+    focusDesktopNode(tileRefs.current.original ?? null);
+    AccessibilityInfo.announceForAccessibility(
+      'Custom preset removed, original selected',
+    );
+  }, []);
+  const handleRemovePreset = useRemovePresetAction(
+    onRemovePreset,
+    handlePresetRemoved,
+  );
 
   const handleTilesKeyDown = useCallback(
     (event: unknown) => {
@@ -236,6 +250,7 @@ export function LookPickerBody({
         keyDownEvents={arrowKeyDownEvents}
         onSelectLook={onSelectLook}
         onUploadPreset={onUploadPreset}
+        onRemovePreset={handleRemovePreset}
         onTileRef={handleTileRef}
       />
       <Text style={styles.note}>{NOTE}</Text>

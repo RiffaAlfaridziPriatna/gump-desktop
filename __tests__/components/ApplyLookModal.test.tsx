@@ -8,6 +8,9 @@ import { ApplyLookModal } from '../../src/components/modals/ApplyLookModal';
 jest.mock('../../src/lib/look/importAlbumPreset', () => ({
   importAlbumPreset: jest.fn(),
 }));
+jest.mock('../../src/lib/look/removeAlbumPreset', () => ({
+  removeAlbumPreset: jest.fn(),
+}));
 
 jest.mock('../../src/components/modals/focusDesktopNode', () => ({
   focusDesktopNode: jest.fn(),

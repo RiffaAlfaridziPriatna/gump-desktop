@@ -228,6 +228,11 @@ export class CulledAlbum {
     this._customLook = requireCustomLook(customLook);
   }
 
+  removeCustomLook(): void {
+    this._customLook = null;
+    this.setDefaultLookId(this._defaultLookId);
+  }
+
   setAiSelectionLevel(level: unknown): void {
     this._aiSelectionLevel = isAiSelectionLevel(level)
       ? level

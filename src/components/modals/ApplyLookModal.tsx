@@ -6,6 +6,7 @@ import { ModalDecorations } from './ModalDecorations';
 import { WindowsScrollThumb } from './WindowsScrollThumb';
 import { AlbumCustomLookContext } from '@context/albumCustomLook';
 import { useImportAlbumPreset } from '@hooks/useImportAlbumPreset';
+import { useRemoveAlbumPreset } from '@hooks/useRemoveAlbumPreset';
 import { useScrollThumbMetrics } from '@hooks/useScrollThumbMetrics';
 import type { CulledAlbumPhoto } from '@lib/culledAlbum/types';
 import type { CustomLook, LookId } from '@lib/look/types';
@@ -77,6 +78,7 @@ export function ApplyLookModal({
   );
   const failureIdRef = useRef(0);
   const { importPreset } = useImportAlbumPreset(albumId);
+  const { removePreset } = useRemoveAlbumPreset(albumId);
   const customLookSource = useMemo(
     () => ({ albumId, customLook }),
     [albumId, customLook],
@@ -114,6 +116,23 @@ export function ApplyLookModal({
         setImportFailure({ reason: 'unreadable', id: failureIdRef.current });
       });
   }, [importPreset]);
+
+  const previewFileUri = previewPhoto?.file.uri ?? '';
+  // Resolves false when the removal failed; the banner then says so.
+  const handleRemovePreset = useCallback(async (): Promise<boolean> => {
+    setImportFailure(null);
+    try {
+      await removePreset(previewFileUri);
+    } catch (error) {
+      reportError(error, { step: 'removeAlbumPreset' });
+      failureIdRef.current += 1;
+      setImportFailure({ reason: 'removeFailed', id: failureIdRef.current });
+      return false;
+    }
+    setSelectedLookId('original');
+    setShowAfter(true);
+    return true;
+  }, [removePreset, previewFileUri]);
 
   useEffect(() => {
     if (visible) {
@@ -171,6 +190,7 @@ export function ApplyLookModal({
                 customLook={customLook}
                 importError={importFailure}
                 onUploadPreset={handleUploadPreset}
+                onRemovePreset={handleRemovePreset}
                 onSelectLook={handleSelectLook}
                 onShowAfterChange={setShowAfter}
               />

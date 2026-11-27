@@ -38,6 +38,24 @@ describe('album custom look', () => {
     expect(loaded.customLook).toEqual(preset);
   });
 
+  it("removeCustomLook clears the preset and drops a 'custom' default to original", () => {
+    const album = makeDomainAlbum();
+    album.replaceCustomLook(preset);
+    album.setDefaultLookId('custom');
+    album.removeCustomLook();
+    expect(album.customLook).toBeNull();
+    expect(album.defaultLookId).toBe('original');
+    expect(reload(album.toPlain()).customLook).toBeNull();
+  });
+
+  it('removeCustomLook keeps a built-in default', () => {
+    const album = makeDomainAlbum();
+    album.replaceCustomLook(preset);
+    album.setDefaultLookId('cleanNatural');
+    album.removeCustomLook();
+    expect(album.defaultLookId).toBe('cleanNatural');
+  });
+
   it.each([
     null,
     'x',

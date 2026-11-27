@@ -51,10 +51,13 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     gap: 6,
-    width: 140,
+    padding: 4,
+    borderRadius: 28,
+    backgroundColor: colors.photoControlScrim,
   },
-  // Idle border is always on so width stays stable; selected uses a matching
-  // border so "Before" does not wrap when unselected (border ate 2px before).
+  // The scrim keeps both labels readable over the light preview bars.
+  // Border is always on (transparent when idle) so width stays stable and
+  // "Before" does not wrap when unselected.
   // Fixed height + tight lineHeight: a tall line box sinks text on Windows.
   segment: {
     width: 67,
@@ -66,7 +69,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   segmentIdle: {
-    borderColor: colors.white,
+    borderColor: 'transparent',
   },
   segmentSelected: {
     backgroundColor: colors.accent,
