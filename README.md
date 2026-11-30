@@ -95,12 +95,36 @@ Fetch-based client hitting `https://api.gump.app` with Bearer token auth. Resour
 | `npm run typecheck` | Run TypeScript compiler check |
 | `npm run build:macos` | Release macOS app (prod, `VERSION.macos`) |
 | `npm run build:macos:staging` | Release macOS app (staging) |
+| `npm run build:macos:distribute` | Developer-ID signed, notarized ZIP with Sparkle (prod; append `-- staging` for staging) |
+| `npm run build:macos:appstore` | Archive, validate and upload a production build to App Store Connect |
 | `npm run build:windows` | Release Windows zip (prod, `VERSION.windows`) |
 | `npm run build:windows:staging` | Release Windows zip (staging) |
 
 App marketing versions are **per platform**: edit `VERSION.macos` or `VERSION.windows` (not a shared `VERSION`). Channel (`prod` / `local` / `staging`) comes from `GUMP_ENV` or the script/env arg.
 
 Release artifacts go to `dist/<env>/<platform>/` (e.g. `dist/prod/macos/`, `dist/staging/windows/`).
+
+### Mac App Store / TestFlight
+
+Run `pod install --project-directory=macos` after pulling the AppStore configuration. Configure the Gump company team (`FWQ2YTUNN4`) in Xcode Settings > Accounts, with signing access and permission to upload the app in App Store Connect. Production `API_BASE_URL` must be provided in `.env` or the environment.
+
+```sh
+npm run build:macos:appstore
+```
+
+This command accepts only production and creates a release archive with Bundle ID `com.gump.cullyourphotos`. The AppStore configuration excludes Sparkle linkage, its framework/helpers, updater menu, feed settings and sandbox exceptions. ZIP distribution keeps its existing Sparkle updater. No extra dependency is installed by the build command.
+
+The workflow verifies signing, App Sandbox, required resources and absence of Sparkle before uploading. The marketing version comes from `VERSION.macos`; the archive build number defaults to `1` (override with a valid `APP_BUILD_NUMBER` if needed), and Xcode manages the final uploaded build number. Upload is eligible for both TestFlight and App Store submission, rather than internal-only testing. It does not submit App Review or publish the app. Wait for Apple processing before selecting the build in App Store Connect.
+
+For API-key authentication instead of a local Xcode account, configure all three environment variables: `APPLE_API_KEY_PATH` (readable `.p8` file), `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER_ID`. Keep keys outside the repository and do not commit credentials. The account/key needs access to the company app and provisioning/signing operations.
+
+To verify locally without uploading:
+
+```sh
+npm run build:macos:appstore -- --archive-only
+```
+
+Each run retains its archive, export options and sanitized logs under `dist/prod/macos/appstore/run.*/`; derived data is separate at `build/macos-appstore/`. A failed archive or validation stops before upload. If upload fails, inspect `upload.log`, fix the reported signing/account/version issue and rerun the command; the previous archive/logs remain available. A successful upload still requires Apple processing, so check the final build number/status in App Store Connect before retrying an upload that may already have been accepted.
 
 ## Project Structure
 

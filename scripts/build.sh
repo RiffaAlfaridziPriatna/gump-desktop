@@ -13,7 +13,7 @@ Usage:
   ./scripts/build.sh <platform> [variant] [env]
 
 Platforms:
-  macos     app (default) | zip | distribute
+  macos     app (default) | zip | distribute | appstore (prod only)
             | distribute-build | distribute-sign | distribute-notarize | distribute-package
   windows   exe (default) | msix
   all       build macos app (host-dependent) — Windows must be built on Windows
@@ -33,6 +33,7 @@ Examples:
   GUMP_ENV=local npm run build:macos
   npm run build:macos:zip
   npm run build:macos:distribute
+  npm run build:macos:appstore
   npm run build:windows
 
 Environment:
@@ -54,6 +55,10 @@ ENV_ARG="${3:-}"
 if [[ -z "$PLATFORM" || "$PLATFORM" == "-h" || "$PLATFORM" == "--help" ]]; then
   usage
   exit 0
+fi
+
+if [[ "$PLATFORM" == macos && "$VARIANT" == appstore ]]; then
+  exec bash "${SCRIPT_DIR}/build/macos-appstore.sh" "${@:3}"
 fi
 
 # Third positional arg, or GUMP_ENV, otherwise prod.
