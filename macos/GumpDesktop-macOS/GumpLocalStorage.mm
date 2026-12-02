@@ -118,16 +118,18 @@ static const NSUInteger kGumpScrfdAnalysisMaxPixelSize =
     (NSUInteger)FaceDetection::kAnalysisMaxPixelSize;
 static const NSUInteger kFaceCropOutputPixelSize = MediaDerivatives::kFaceCropOutputPixelSize;
 
-- (NSString *)cullingAlbumDirectory:(NSString *)albumId
+- (NSString *)cullingAlbumsRootDirectory
 {
   NSURL *appSupport =
       [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory
                                              inDomains:NSUserDomainMask]
           .firstObject;
-  NSURL *dir = [[appSupport URLByAppendingPathComponent:@"Gump/culling-albums" isDirectory:YES]
-      URLByAppendingPathComponent:albumId
-                      isDirectory:YES];
-  return dir.path;
+  return [appSupport URLByAppendingPathComponent:@"Gump/culling-albums" isDirectory:YES].path;
+}
+
+- (NSString *)cullingAlbumDirectory:(NSString *)albumId
+{
+  return [[self cullingAlbumsRootDirectory] stringByAppendingPathComponent:albumId];
 }
 
 - (NSString *)pathFromUri:(NSString *)uri
@@ -3105,6 +3107,77 @@ RCT_EXPORT_METHOD(getImageDimensions:(NSString *)uri
   return parts.lastObject ?: path;
 }
 
+static NSString *GumpExportCodeForErrno(int posixCode)
+{
+  switch (posixCode) {
+    case ENOSPC:
+      return @"E_DISK_FULL";
+    case EACCES:
+    case EPERM:
+    case EROFS:
+      return @"E_NOT_WRITABLE";
+    default:
+      return nil;
+  }
+}
+
+static NSString *GumpExportCodeForError(NSError *error)
+{
+  for (NSError *current = error; current != nil;
+       current = current.userInfo[NSUnderlyingErrorKey]) {
+    if ([current.domain isEqualToString:NSPOSIXErrorDomain]) {
+      NSString *code = GumpExportCodeForErrno((int)current.code);
+      if (code != nil) {
+        return code;
+      }
+    } else if ([current.domain isEqualToString:NSCocoaErrorDomain]) {
+      switch (current.code) {
+        case NSFileWriteOutOfSpaceError:
+          return @"E_DISK_FULL";
+        case NSFileWriteNoPermissionError:
+        case NSFileWriteVolumeReadOnlyError:
+          return @"E_NOT_WRITABLE";
+        default:
+          break;
+      }
+    }
+  }
+  return nil;
+}
+
+// Rejects with a fixed message and a path-free error; never forwards the raw NSError.
+static void GumpRejectExport(
+    RCTPromiseRejectBlock reject,
+    NSString *code,
+    NSString *fallbackMessage,
+    NSUInteger missingCount)
+{
+  NSString *message = fallbackMessage;
+  NSDictionary *userInfo = @{};
+  if ([code isEqualToString:@"E_DISK_FULL"]) {
+    message = @"Not enough disk space";
+  } else if ([code isEqualToString:@"E_NOT_WRITABLE"]) {
+    message = @"Destination is not writable";
+  } else if ([code isEqualToString:@"E_SOURCE_MISSING"]) {
+    message = @"Source file is missing";
+    userInfo = @{@"missingCount" : @(missingCount)};
+  }
+  reject(code, message, [NSError errorWithDomain:@"GumpExport" code:0 userInfo:userInfo]);
+}
+
+static void GumpRejectExportError(
+    RCTPromiseRejectBlock reject,
+    NSError *error,
+    NSString *fallbackCode,
+    NSString *fallbackMessage)
+{
+  NSString *code = GumpExportCodeForError(error);
+  if (code == nil && error != nil) {
+    fallbackMessage = [NSString stringWithFormat:@"%@ (%@ %ld)", fallbackMessage, error.domain, (long)error.code];
+  }
+  GumpRejectExport(reject, code ?: fallbackCode, fallbackMessage, 0);
+}
+
 - (BOOL)ensureDirectoryAtPath:(NSString *)path error:(NSError **)error
 {
   BOOL isDirectory = NO;
@@ -3219,12 +3292,13 @@ RCT_EXPORT_METHOD(createZipFromEntries:(NSArray *)entries
       NSString *parent = zipPath.stringByDeletingLastPathComponent;
       NSError *dirError = nil;
       if (![self ensureDirectoryAtPath:parent error:&dirError]) {
-        reject(@"EEXPORTDIR", dirError.localizedDescription ?: @"Unable to create zip directory", dirError);
+        GumpRejectExportError(reject, dirError, @"EEXPORTDIR", @"Unable to create zip directory");
         return;
       }
 
       std::vector<ZipStore::Entry> zipEntries;
       zipEntries.reserve(entries.count);
+      NSUInteger missingCount = 0;
       for (id rawEntry in entries) {
         if (![rawEntry isKindOfClass:[NSDictionary class]]) {
           reject(@"EINVAL", @"Invalid zip entry", nil);
@@ -3240,13 +3314,18 @@ RCT_EXPORT_METHOD(createZipFromEntries:(NSArray *)entries
         NSString *sourcePath = [self pathFromUri:uri];
         if (sourcePath.length == 0 ||
             ![[NSFileManager defaultManager] fileExistsAtPath:sourcePath]) {
-          reject(@"ENOENT", @"Zip source file not found", nil);
-          return;
+          missingCount += 1;
+          continue;
         }
         zipEntries.push_back(ZipStore::Entry{
             std::filesystem::path([sourcePath UTF8String]),
             std::string([name UTF8String]),
         });
+      }
+
+      if (missingCount > 0) {
+        GumpRejectExport(reject, @"E_SOURCE_MISSING", nil, missingCount);
+        return;
       }
 
       if ([[NSFileManager defaultManager] fileExistsAtPath:zipPath]) {
@@ -3263,11 +3342,27 @@ RCT_EXPORT_METHOD(createZipFromEntries:(NSArray *)entries
           @"fileName" : fileName,
           @"byteSize" : @(result.byteSize),
         });
-      } catch (const std::exception &ex) {
-        reject(@"EZIP", [NSString stringWithUTF8String:ex.what()], nil);
+      } catch (const ZipStore::Error &ex) {
+        const int zipErrno = ex.code();
+        [[NSFileManager defaultManager] removeItemAtPath:zipPath error:nil];
+        // A source read failure is not a destination write failure.
+        NSString *zipCode = ex.isSourceFailure() ? nil : GumpExportCodeForErrno(zipErrno);
+        GumpRejectExport(
+            reject,
+            zipCode ?: @"EZIP",
+            [NSString stringWithFormat:@"Unable to create zip file (errno %d)", zipErrno],
+            0);
+      } catch (const std::exception &) {
+        [[NSFileManager defaultManager] removeItemAtPath:zipPath error:nil];
+        GumpRejectExport(reject, @"EZIP", @"Unable to create zip file", 0);
       }
     } @catch (NSException *exception) {
-      reject(@"EUNKNOWN", exception.reason, nil);
+      [[NSFileManager defaultManager] removeItemAtPath:zipPath error:nil];
+      GumpRejectExport(
+          reject,
+          @"EUNKNOWN",
+          [NSString stringWithFormat:@"Unable to create zip file (%@)", exception.name],
+          0);
     }
   });
 }
@@ -3335,6 +3430,49 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
   });
 }
 
+RCT_EXPORT_METHOD(getFreeDiskSpace:(NSString *)path
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+{
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    @try {
+      if (![path hasPrefix:@"/"] || [path.pathComponents containsObject:@".."]) {
+        reject(@"EINVAL", @"An absolute path without parent references is required", nil);
+        return;
+      }
+
+      NSFileManager *fm = [NSFileManager defaultManager];
+      NSString *probe = path;
+      while (![fm fileExistsAtPath:probe]) {
+        NSString *parent = probe.stringByDeletingLastPathComponent;
+        if (parent.length == 0 || [parent isEqualToString:probe]) {
+          reject(@"EINVAL", @"No existing parent directory for path", nil);
+          return;
+        }
+        probe = parent;
+      }
+
+      NSError *error = nil;
+      NSDictionary<NSURLResourceKey, id> *values =
+          [[NSURL fileURLWithPath:probe] resourceValuesForKeys:@[
+            NSURLVolumeAvailableCapacityForImportantUsageKey,
+            NSURLVolumeAvailableCapacityKey,
+          ] error:&error];
+      NSNumber *available = values[NSURLVolumeAvailableCapacityForImportantUsageKey];
+      if (available == nil) {
+        available = values[NSURLVolumeAvailableCapacityKey];
+      }
+      if (available == nil) {
+        reject(@"EDISKSPACE", @"Unable to read free disk space", nil);
+        return;
+      }
+      resolve(@{@"availableBytes" : available});
+    } @catch (NSException *exception) {
+      reject(@"EUNKNOWN", exception.reason, nil);
+    }
+  });
+}
+
 - (NSString *)lookCubePathForId:(NSString *)lookId
 {
   if (lookId.length == 0 || [lookId isEqualToString:@"original"]) {
@@ -3355,12 +3493,20 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
   return path;
 }
 
+static const unsigned long long kGumpMaxCubeFileBytes = 32ULL * 1024ULL * 1024ULL;
+
 - (NSData *)colorCubeDataFromCubePath:(NSString *)cubePath
                             intensity:(CGFloat)intensityPercent
                             dimension:(NSInteger *)outDimension
                            smoothPasses:(NSInteger)smoothPasses
                     highlightSoftAmount:(CGFloat)highlightSoftAmount
 {
+  // 65^3 rows fit well under this; bigger files are not a supported cube.
+  NSNumber *cubeBytes =
+      [[NSFileManager defaultManager] attributesOfItemAtPath:cubePath error:nil][NSFileSize];
+  if (cubeBytes == nil || cubeBytes.unsignedLongLongValue > kGumpMaxCubeFileBytes) {
+    return nil;
+  }
   NSString *contents = [NSString stringWithContentsOfFile:cubePath
                                                  encoding:NSUTF8StringEncoding
                                                     error:nil];
@@ -3375,14 +3521,15 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
     if (line.length == 0 || [line hasPrefix:@"#"]) {
       continue;
     }
-    if ([line hasPrefix:@"TITLE"] || [line hasPrefix:@"DOMAIN_"]) {
-      continue;
-    }
     if ([line hasPrefix:@"LUT_3D_SIZE"]) {
       NSArray *parts = [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
       if (parts.count >= 2) {
         size = [parts[1] integerValue];
       }
+      continue;
+    }
+    // Any other keyword (TITLE, DOMAIN_*, LUT_3D_INPUT_RANGE) is metadata, never a data row.
+    if ([[NSCharacterSet letterCharacterSet] characterIsMember:[line characterAtIndex:0]]) {
       continue;
     }
     NSArray *parts = [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -3402,7 +3549,8 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
   }
 
   const NSInteger expected = size * size * size * 3;
-  if (size <= 1 || values.count < (NSUInteger)expected) {
+  // CIColorCube ignores sizes above 65; surplus rows mean a shifted lattice.
+  if (size <= 1 || size > 65 || values.count != (NSUInteger)expected) {
     return nil;
   }
 
@@ -3484,13 +3632,26 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
   return data;
 }
 
-/// Presence/Effects that a 3D LUT cannot carry. Amounts mirror Lightroom Develop
-/// at preset Amount 100; scaled by look intensity.
+static CGFloat GumpLookFinishingValue(NSDictionary *finishing, NSString *key, CGFloat lo, CGFloat hi, CGFloat fallback)
+{
+  id raw = finishing[key];
+  if (![raw isKindOfClass:[NSNumber class]]) {
+    return fallback;
+  }
+  const double value = [raw doubleValue];
+  if (!isfinite(value)) {
+    return fallback;
+  }
+  return MAX(lo, MIN(hi, (CGFloat)value));
+}
+
+/// Presence/Effects that a 3D LUT cannot carry. Values come from JS (lookCatalog)
+/// as Lightroom slider units plus GUMP fields; scaled by look intensity.
 - (CIImage *)applyLookFinishingToImage:(CIImage *)image
-                                lookId:(NSString *)lookId
+                             finishing:(NSDictionary *)finishing
                              intensity:(CGFloat)intensityPercent
 {
-  if (image == nil || lookId.length == 0) {
+  if (image == nil || finishing == nil) {
     return image;
   }
   const CGFloat t = MAX(0.0, MIN(1.0, intensityPercent / 100.0));
@@ -3499,51 +3660,20 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
   }
 
   // LR Presence / Effects (spatial). Tone/WB/HSL live in the cube.
-  CGFloat texture = 0, clarity = 0, dehaze = 0;
-  CGFloat vigAmount = 0, vigMidpoint = 50, vigFeather = 0.75;
-  CGFloat grainAmount = 0, grainSize = 25, grainRough = 45;
-  CGFloat warmNudge = 0, settleNudge = 0;
-  CGFloat darken = 0, blueCrush = 0;
-  BOOL vigFrameEllipse = NO;
-  BOOL known = NO;
-  if ([lookId isEqualToString:@"warmRomantic"]) {
-    known = YES;
-    texture = -5;
-    clarity = -8;
-    dehaze = -3;
-    vigAmount = -8;
-    vigMidpoint = 45;
-    grainAmount = 10;
-    grainSize = 25;
-    grainRough = 45;
-    warmNudge = 0.045;
-    settleNudge = 0.035;
-  } else if ([lookId isEqualToString:@"cleanNatural"]) {
-    known = YES;
-    texture = -5;
-    clarity = -5;
-    dehaze = 0;
-    vigAmount = 0;
-    grainAmount = 0;
-  } else if ([lookId isEqualToString:@"filmMood"]) {
-    known = YES;
-    // Cube = curve70 + warm + pull20. Pair with frame-ellipse vig −30 (FM_latest_03b).
-    texture = -3;
-    clarity = 0;
-    dehaze = 0;
-    vigAmount = -30;
-    vigMidpoint = 40;
-    vigFeather = 0.75;
-    vigFrameEllipse = YES;
-    grainAmount = 0;
-    warmNudge = 0;
-    settleNudge = 0;
-    blueCrush = 0;
-    darken = 0;
-  }
-  if (!known) {
-    return image;
-  }
+  CGFloat texture = GumpLookFinishingValue(finishing, @"texture", -100, 100, 0);
+  CGFloat clarity = GumpLookFinishingValue(finishing, @"clarity", -100, 100, 0);
+  CGFloat dehaze = GumpLookFinishingValue(finishing, @"dehaze", -100, 100, 0);
+  CGFloat vigAmount = GumpLookFinishingValue(finishing, @"vignetteAmount", -100, 100, 0);
+  CGFloat vigMidpoint = GumpLookFinishingValue(finishing, @"vignetteMidpoint", 0, 100, 50);
+  CGFloat vigFeather = GumpLookFinishingValue(finishing, @"vignetteFeather", 0, 100, 50) / 100.0;
+  CGFloat grainAmount = GumpLookFinishingValue(finishing, @"grainAmount", 0, 100, 0);
+  CGFloat grainSize = GumpLookFinishingValue(finishing, @"grainSize", 0, 100, 25);
+  CGFloat grainRough = GumpLookFinishingValue(finishing, @"grainRoughness", 0, 100, 50);
+  CGFloat warmNudge = GumpLookFinishingValue(finishing, @"warmNudge", 0, 1, 0);
+  CGFloat settleNudge = GumpLookFinishingValue(finishing, @"settleNudge", 0, 1, 0);
+  const CGFloat darken = 0, blueCrush = 0;
+  id rawFrameEllipse = finishing[@"vignetteFrameEllipse"];
+  const BOOL vigFrameEllipse = [rawFrameEllipse isKindOfClass:[NSNumber class]] && [rawFrameEllipse boolValue];
 
   CIImage *current = image;
   const CGRect bounds = image.extent;
@@ -3783,12 +3913,48 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
   return current;
 }
 
+static NSString *const GumpLookLutParseErrorDomain = @"GumpLookLutParse";
+
+// One path segment: no separators, no parent reference.
+static BOOL GumpIsSafePathSegment(NSString *segment)
+{
+  return segment.length > 0 && ![segment isEqualToString:@"."] &&
+         [segment rangeOfString:@"/"].location == NSNotFound &&
+         [segment rangeOfString:@"\\"].location == NSNotFound &&
+         [segment rangeOfString:@".."].location == NSNotFound;
+}
+
+// Real path of lutPath when it sits inside root after resolving symlinks; nil otherwise.
+static NSString *GumpRealPathInsideRoot(NSString *path, NSString *root, BOOL *outMissing)
+{
+  *outMissing = NO;
+  if (![path hasPrefix:@"/"] || [path.pathComponents containsObject:@".."]) {
+    return nil;
+  }
+  char resolvedRoot[PATH_MAX];
+  char resolvedPath[PATH_MAX];
+  if (realpath(root.fileSystemRepresentation, resolvedRoot) == NULL ||
+      realpath(path.fileSystemRepresentation, resolvedPath) == NULL) {
+    *outMissing = YES;
+    return nil;
+  }
+  NSString *rootString = [NSString stringWithUTF8String:resolvedRoot];
+  NSString *pathString = [NSString stringWithUTF8String:resolvedPath];
+  if (![pathString hasPrefix:[rootString stringByAppendingString:@"/"]]) {
+    return nil;
+  }
+  return pathString;
+}
+
 - (NSString *)applyLookLutFromPath:(NSString *)sourcePath
                             toPath:(NSString *)destPath
                             lookId:(NSString *)lookId
+                           lutPath:(NSString *)lutPath
+                         finishing:(NSDictionary *)finishing
                          intensity:(CGFloat)intensityPercent
                       maxPixelSize:(NSUInteger)maxPixelSize
                        jpegQuality:(CGFloat)jpegQuality
+                             error:(NSError **)outError
 {
   if (sourcePath.length == 0 || destPath.length == 0) {
     return nil;
@@ -3800,6 +3966,9 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
                                              attributes:nil
                                                   error:&dirError];
   if (dirError != nil) {
+    if (outError != NULL) {
+      *outError = dirError;
+    }
     return nil;
   }
 
@@ -3833,7 +4002,7 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
   const CGRect renderRect = input.extent;
 
   if (![lookId isEqualToString:@"original"] && intensityPercent > 0.0) {
-    NSString *cubePath = [self lookCubePathForId:lookId];
+    NSString *cubePath = lutPath.length > 0 ? lutPath : [self lookCubePathForId:lookId];
     NSInteger dimension = 0;
     // Film Mood curve70+warm+pull20 cube is already smooth — skip lattice smooth.
     const NSInteger smoothPasses = 0;
@@ -3845,6 +4014,9 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
                                     highlightSoftAmount:highlightSoft];
     if (cubeData == nil || dimension <= 1) {
       CGColorSpaceRelease(srgb);
+      if (lutPath.length > 0 && outError != NULL) {
+        *outError = [NSError errorWithDomain:GumpLookLutParseErrorDomain code:0 userInfo:nil];
+      }
       return nil;
     }
     CIFilter *filter = [CIFilter filterWithName:@"CIColorCubeWithColorSpace"];
@@ -3868,11 +4040,9 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
     }
   }
 
-  if (intensityPercent > 0.0 &&
-      ([lookId isEqualToString:@"warmRomantic"] || [lookId isEqualToString:@"cleanNatural"] ||
-       [lookId isEqualToString:@"filmMood"])) {
+  if (intensityPercent > 0.0 && finishing != nil) {
     CIImage *finished = [self applyLookFinishingToImage:output
-                                                 lookId:lookId
+                                              finishing:finishing
                                               intensity:intensityPercent];
     if (finished != nil) {
       output = finished;
@@ -3909,7 +4079,12 @@ RCT_EXPORT_METHOD(ensureExportStagingDirectory:(RCTPromiseResolveBlock)resolve
                                        properties:@{
                                          NSImageCompressionFactor : @(quality),
                                        }];
-  if (jpegData.length == 0 || ![jpegData writeToFile:destPath atomically:YES]) {
+  NSError *writeError = nil;
+  if (jpegData.length == 0 ||
+      ![jpegData writeToFile:destPath options:NSDataWritingAtomic error:&writeError]) {
+    if (outError != NULL) {
+      *outError = writeError;
+    }
     return nil;
   }
 
@@ -3922,29 +4097,69 @@ RCT_EXPORT_METHOD(applyLook:(NSString *)sourceUri
                   intensity:(nonnull NSNumber *)intensity
                   maxPixelSize:(nonnull NSNumber *)maxPixelSize
                   jpegQuality:(nonnull NSNumber *)jpegQuality
+                  finishing:(NSDictionary *)finishing
+                  lutPath:(NSString *)lutPath
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     @try {
+      NSString *resolvedLutPath = nil;
+      if ([lutPath isKindOfClass:[NSString class]] && lutPath.length > 0) {
+        BOOL lutMissing = NO;
+        resolvedLutPath =
+            GumpRealPathInsideRoot(lutPath, [self cullingAlbumsRootDirectory], &lutMissing);
+        if (resolvedLutPath == nil) {
+          dispatch_async(dispatch_get_main_queue(), ^{
+            if (lutMissing) {
+              reject(@"ELOOK_LUT_MISSING", @"Look LUT file is missing", nil);
+            } else {
+              reject(@"EINVAL", @"Look LUT must be inside the album storage", nil);
+            }
+          });
+          return;
+        }
+      }
+
       NSString *sourcePath = [self pathFromUri:sourceUri];
       if (sourcePath.length == 0 ||
           ![[NSFileManager defaultManager] fileExistsAtPath:sourcePath]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-          resolve(@{@"uri" : [NSNull null]});
+          GumpRejectExport(reject, @"E_SOURCE_MISSING", nil, 1);
         });
         return;
       }
 
+      const BOOL destExistedBefore =
+          destPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:destPath];
+      NSError *bakeError = nil;
       NSString *generatedPath =
           [self applyLookLutFromPath:sourcePath
                               toPath:destPath
                               lookId:lookId ?: @"original"
+                             lutPath:resolvedLutPath
+                           finishing:[finishing isKindOfClass:[NSDictionary class]] ? finishing : nil
                            intensity:intensity.doubleValue
                         maxPixelSize:maxPixelSize.unsignedIntegerValue
-                         jpegQuality:jpegQuality.doubleValue];
+                         jpegQuality:jpegQuality.doubleValue
+                               error:&bakeError];
       dispatch_async(dispatch_get_main_queue(), ^{
-        if (generatedPath.length > 0) {
+        NSString *bakeCode = GumpExportCodeForError(bakeError);
+        if (bakeCode != nil || (generatedPath.length == 0)) {
+          if (destPath.length > 0 && !destExistedBefore) {
+            [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
+          }
+          NSString *detail =
+              bakeError != nil
+                  ? [NSString stringWithFormat:@"Apply look failed (%@ %ld)", bakeError.domain, (long)bakeError.code]
+                  : @"Apply look failed";
+          if (bakeCode == nil &&
+              [bakeError.domain isEqualToString:GumpLookLutParseErrorDomain]) {
+            reject(@"ELOOK_LUT_PARSE", @"Look LUT file could not be parsed", nil);
+            return;
+          }
+          GumpRejectExport(reject, bakeCode ?: @"ELOOK", detail, 0);
+        } else if (generatedPath.length > 0) {
           NSDictionary *attributes =
               [[NSFileManager defaultManager] attributesOfItemAtPath:generatedPath
                                                                error:nil];
@@ -3954,13 +4169,57 @@ RCT_EXPORT_METHOD(applyLook:(NSString *)sourceUri
             @"path" : generatedPath,
             @"size" : fileSize,
           });
-        } else {
-          resolve(@{@"uri" : [NSNull null]});
         }
       });
     } @catch (NSException *exception) {
       dispatch_async(dispatch_get_main_queue(), ^{
-        reject(@"ELOOK", exception.reason ?: @"Apply look failed", nil);
+        GumpRejectExport(
+            reject,
+            @"ELOOK",
+            [NSString stringWithFormat:@"Apply look failed (%@)", exception.name],
+            0);
+      });
+    }
+  });
+}
+
+RCT_EXPORT_METHOD(writeAlbumLookFile:(NSString *)albumId
+                  fileName:(NSString *)fileName
+                  text:(NSString *)text
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+{
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    @try {
+      if (!GumpIsSafePathSegment(albumId) || !GumpIsSafePathSegment(fileName) ||
+          ![text isKindOfClass:[NSString class]]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          reject(@"EINVAL", @"Album id and file name must be plain names", nil);
+        });
+        return;
+      }
+      NSString *looksDir =
+          [[self cullingAlbumDirectory:albumId] stringByAppendingPathComponent:@"looks"];
+      NSString *destPath = [looksDir stringByAppendingPathComponent:fileName];
+      NSError *error = nil;
+      BOOL ok = [[NSFileManager defaultManager] createDirectoryAtPath:looksDir
+                                          withIntermediateDirectories:YES
+                                                           attributes:nil
+                                                                error:&error] &&
+                [text writeToFile:destPath
+                       atomically:YES
+                         encoding:NSUTF8StringEncoding
+                            error:&error];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!ok) {
+          GumpRejectExportError(reject, error, @"ELOOK", @"Write look file failed");
+          return;
+        }
+        resolve(destPath);
+      });
+    } @catch (NSException *exception) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        reject(@"EUNKNOWN", exception.reason, nil);
       });
     }
   });
@@ -3978,14 +4237,14 @@ RCT_EXPORT_METHOD(copyFile:(NSString *)sourcePath
         return;
       }
       if (![[NSFileManager defaultManager] fileExistsAtPath:sourcePath]) {
-        reject(@"ENOENT", @"Source file not found", nil);
+        GumpRejectExport(reject, @"E_SOURCE_MISSING", nil, 1);
         return;
       }
 
       NSString *parent = destinationPath.stringByDeletingLastPathComponent;
       NSError *dirError = nil;
       if (![self ensureDirectoryAtPath:parent error:&dirError]) {
-        reject(@"EEXPORTDIR", dirError.localizedDescription ?: @"Unable to create destination directory", dirError);
+        GumpRejectExportError(reject, dirError, @"EEXPORTDIR", @"Unable to create destination directory");
         return;
       }
 
@@ -3998,7 +4257,8 @@ RCT_EXPORT_METHOD(copyFile:(NSString *)sourcePath
                                                             toPath:destinationPath
                                                              error:&copyError];
       if (!copied) {
-        reject(@"ECOPY", copyError.localizedDescription ?: @"Unable to copy export file", copyError);
+        [[NSFileManager defaultManager] removeItemAtPath:destinationPath error:nil];
+        GumpRejectExportError(reject, copyError, @"ECOPY", @"Unable to copy export file");
         return;
       }
 
@@ -4012,7 +4272,12 @@ RCT_EXPORT_METHOD(copyFile:(NSString *)sourcePath
         @"byteSize" : fileSize,
       });
     } @catch (NSException *exception) {
-      reject(@"EUNKNOWN", exception.reason, nil);
+      [[NSFileManager defaultManager] removeItemAtPath:destinationPath error:nil];
+      GumpRejectExport(
+          reject,
+          @"EUNKNOWN",
+          [NSString stringWithFormat:@"Unable to copy export file (%@)", exception.name],
+          0);
     }
   });
 }

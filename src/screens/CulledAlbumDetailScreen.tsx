@@ -3,10 +3,12 @@ import {UploadAwareModalShell} from '@components/navigation/UploadAwareModalShel
 import {
   CulledAlbumDetailSidebar,
 } from '@components/culling/CulledAlbumDetailSidebar';
-import {CulledAlbumPhotoGrid} from '@components/culling/CulledAlbumPhotoGrid';
+import {CulledAlbumGridWithSummary} from '@components/culling/CulledAlbumGridWithSummary';
+import {PICK_PHOTOS_HINT} from '@components/culling/UploadPickedButton';
 import {CulledAlbumDetailHeader} from '@components/culling/CulledAlbumDetailHeader';
 import {ProfileMenuPopup} from '@components/navigation/ProfileMenu';
 import {ApplyLookModal} from '@components/modals/ApplyLookModal';
+import {ApplyLookScopeModal} from '@components/modals/ApplyLookScopeModal';
 import {DeletePhotoModal} from '@components/modals/DeletePhotoModal';
 import {ExportPhotosModal} from '@components/modals/ExportPhotosModal';
 import {UploadModal} from '@components/modals/UploadModal';
@@ -15,15 +17,16 @@ import {
   type UploadSelectedPhase,
 } from '@components/modals/UploadSelectedModal';
 import {
-  exportQualityLabel,
   estimateUploadSizeGb,
 } from '@application/plan/uploadStorageEstimate';
-import type {LookId} from '@lib/look/types';
+import {selectPreviewPhoto} from '@lib/culledAlbum/selectPreviewPhoto';
+import {getLookLabel} from '@lib/look/lookCatalog';
 import {FileAsset} from '@services/upload/types';
 import {UploadToast} from '@components/upload/UploadToast';
-import {FaceStatusTooltip} from '@components/culling/FaceStatusTooltip';
+import {AlbumCustomLookContext} from '@context/albumCustomLook';
 import {
   useCulledAlbumActions,
+  useCulledAlbumPhoto,
   useCulledAlbumPhotosState,
   useCulledAlbumServerUploadBatch,
   useCulledAlbumStore,
@@ -31,17 +34,23 @@ import {
 import {useCulledAlbumPhotos} from '@hooks/useCulledAlbumPhotos';
 import {useCulledAlbumDetailData} from '@hooks/useCulledAlbumDetailData';
 import {useCulledAlbumFilters} from '@hooks/useCulledAlbumFilters';
+import {useAlbumLookFlow} from '@hooks/useAlbumLookFlow';
+import {useAiSelectionFlow} from '@hooks/useAiSelectionFlow';
+import {AiSelectionToast} from '@components/culling/AiSelectionToast';
+import {DEFAULT_AI_SELECTION_LEVEL} from '@domain/valueObjects/AiSelection';
+import {useGridFocus} from '@hooks/useGridFocus';
+import {useStableGridPhotos} from '@hooks/useStableGridPhotos';
+import {hasPickedOutsideView, usePickedPhotos} from '@hooks/usePickedPhotos';
 import {usePreloadGridImages} from '@hooks/usePreloadGridImages';
-import {useKeyFaceTooltip} from '@hooks/useKeyFaceTooltip';
 import {useProfileMenu} from '@hooks/useProfileMenu';
 import {useUploadAwareModalScreen} from '@hooks/useUploadAwareModalScreen';
-import {cullingEngine} from '@lib/culling/cullingEngine';
 import {
   computeServerUploadBatchByteProgress,
   countServerUploadBatchItems,
   isServerUploadBatchFinished,
 } from '@lib/culledAlbum/serverUploadProgress';
 import {getPhotoById, saveLastCullFilters} from '@lib/culledAlbum/store';
+import {photoDetailParams} from '@lib/culledAlbum/photoDetailParams';
 import {photoKey} from '@lib/culledAlbum/photoStateStore';
 import {bumpPhotoVersion} from '@lib/culledAlbum/photoVersionStore';
 import {captureAppEvent} from '@lib/observability/posthogClient';
@@ -50,17 +59,15 @@ import {
   getUploadLookBakeState,
   subscribeUploadLookBake,
 } from '@lib/look/uploadLookBake';
-import {preloadImage, preloadImages} from '@lib/media/imagePreload';
+import {toFacesPanelPhoto} from '@lib/culling/facesPanelPhoto';
+import {preloadImage} from '@lib/media/imagePreload';
 import {
   resolveDetailDisplayUri,
   resolveGridDisplayUri,
 } from '@lib/storage/localStorage';
-import {stabilizeGridPhotos} from '@lib/culledAlbum/stableGridPhotos';
-import {
-  toCullingPhoto,
-  isCulledPhotoDisabled,
-  hasInFlightServerUploads,
-} from '@lib/culledAlbum/types';
+import {hasInFlightServerUploads} from '@lib/culledAlbum/types';
+import {getExportFigmaReview} from '@lib/culledAlbum/exportFigmaReview';
+import {getUploadFigmaReview} from '@lib/culledAlbum/uploadFigmaReview';
 import {colors} from '@lib/ui/colors';
 import {fonts} from '@lib/ui/typography';
 import {MainStackParamList} from '../app/MainNavigator';
@@ -95,6 +102,8 @@ const CONTENT_COLUMN_GAP = 24;
 export default function CulledAlbumDetailScreen({navigation, route}: Props) {
   const {albumId} = route.params;
   const openUploadProgress = route.params.openUploadProgress === true;
+  const figmaReview = getUploadFigmaReview();
+  const exportFigmaReview = getExportFigmaReview();
   const {shellProps, handleBack, handleBackPressIn} = useUploadAwareModalScreen(
     navigation,
     route.params.instant,
@@ -133,36 +142,17 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
   }, [albumId, isFocused, resumeInFlightWork]);
   const {
     stats,
-    keyFaces,
     isAnalyzing,
     toggleSelection,
     updateStarRating,
     deletePhoto,
   } = useCulledAlbumDetailData(albumId, albumPhotos, !loadingPhotos);
 
-  const {
-    screenRootRef,
-    keyFaceTooltip,
-    keyFaceTooltipWidth,
-    keyFaceTooltipHeight,
-    screenOrigin,
-    syncScreenOrigin,
-    handleKeyFaceTooltipChange,
-    dismissKeyFaceTooltip,
-    setKeyFaceTooltipWidth,
-    setKeyFaceTooltipHeight,
-  } = useKeyFaceTooltip();
-
-  const gridPhotosCacheRef = useRef(new Map());
-  const previousGridPhotosRef = useRef<
-    ReturnType<typeof stabilizeGridPhotos>
-  >([]);
   const [photoToDelete, setPhotoToDelete] = useState<{
     photoId: string;
     fileName: string;
   } | null>(null);
   const [cullFiltersExpanded, setCullFiltersExpanded] = useState(true);
-  const [keyFacesExpanded, setKeyFacesExpanded] = useState(true);
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [uploadPhase, setUploadPhase] =
     useState<UploadSelectedPhase>('confirm');
@@ -170,22 +160,44 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
   const [uploadSessionSizeGb, setUploadSessionSizeGb] = useState(0);
   const uploadModalDismissedRef = useRef(false);
   const [showExportModal, setShowExportModal] = useState(false);
-  const [showApplyLookModal, setShowApplyLookModal] = useState(false);
   const [showAddPhotosModal, setShowAddPhotosModal] = useState(false);
   const [mainContentWidth, setMainContentWidth] = useState(0);
+  const customLook = albumRecord?.customLook ?? null;
+  const customLookSource = useMemo(
+    () => ({albumId, customLook}),
+    [albumId, customLook],
+  );
+  const lookFlow = useAlbumLookFlow(
+    albumId,
+    albumPhotos.length > 0,
+    customLook?.name,
+  );
+  const defaultLookId = albumRecord?.defaultLookId ?? 'original';
+  const aiSelectionFlow = useAiSelectionFlow(
+    albumId,
+    albumRecord?.aiSelectionLevel ?? DEFAULT_AI_SELECTION_LEVEL,
+  );
+  const {draftLevel, status, setDraftLevel, update} = aiSelectionFlow;
+  const aiSelectionProps = useMemo(
+    () => ({
+      draftLevel,
+      status,
+      onLevelChange: setDraftLevel,
+      onUpdate: update,
+    }),
+    [draftLevel, status, setDraftLevel, update],
+  );
+  const statusLookLabel =
+    defaultLookId !== 'original'
+      ? getLookLabel(defaultLookId, customLook?.name)
+      : undefined;
   const isBlockingModalOpen =
     photoToDelete !== null ||
     showUploadModal ||
     showExportModal ||
-    showApplyLookModal ||
+    lookFlow.pickerVisible ||
+    lookFlow.scopeVisible ||
     showAddPhotosModal;
-
-  useEffect(() => {
-    if (!isBlockingModalOpen) {
-      return;
-    }
-    dismissKeyFaceTooltip();
-  }, [dismissKeyFaceTooltip, isBlockingModalOpen]);
 
   useEffect(() => {
     setMainContentWidth(0);
@@ -227,52 +239,7 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
   const cullingBusy = isAnalyzing || isLocalImporting || isAnalysisQueueBusy;
   const canDeletePhoto = cullingCompleted && !cullingBusy;
 
-  // Keep the detail grid on already-culled photos only. Newly imported files
-  // stay out of the grid until analysis finishes, so local import feels like
-  // "nothing happened" besides the toast / progress pill.
-  const rawGridPhotos = useMemo(() => {
-    return albumPhotos
-      .filter(
-        photo =>
-          photo.status === 'uploaded' && photo.analysisStatus === 'analyzed',
-      )
-      .map(photo => ({
-        photoId: photo.photoId,
-        lookId: photo.lookId,
-        lookIntensity: photo.lookIntensity,
-        disabled: isCulledPhotoDisabled(photo),
-        analysis: toCullingPhoto(photo),
-      }));
-  }, [albumPhotos]);
-
-  const liveGridPhotos = useMemo(() => {
-    const stablePhotos = stabilizeGridPhotos(
-      gridPhotosCacheRef.current,
-      rawGridPhotos,
-      previousGridPhotosRef.current,
-    );
-    previousGridPhotosRef.current = stablePhotos;
-    return stablePhotos;
-  }, [rawGridPhotos]);
-
-  const frozenGridPhotosRef = useRef(liveGridPhotos);
-  const wasCullingBusyRef = useRef(false);
-  if (cullingBusy) {
-    if (!wasCullingBusyRef.current && liveGridPhotos.length > 0) {
-      frozenGridPhotosRef.current = liveGridPhotos;
-    }
-    wasCullingBusyRef.current = true;
-  } else {
-    wasCullingBusyRef.current = false;
-    if (liveGridPhotos.length > 0) {
-      frozenGridPhotosRef.current = liveGridPhotos;
-    }
-  }
-
-  const gridPhotos =
-    cullingBusy && frozenGridPhotosRef.current.length > 0
-      ? frozenGridPhotosRef.current
-      : liveGridPhotos;
+  const gridPhotos = useStableGridPhotos(albumPhotos, cullingBusy);
 
   const totalPhotos = gridPhotos.length;
 
@@ -280,24 +247,18 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
     activeFilters,
     selectionFilter,
     starRatingFilter,
-    filteredPhotos,
-    actionPhotos,
+    gridView,
     filterCounts,
-    selectedCount,
-    actionCount,
+    hasActiveFilter,
     toggleFilter,
+    clearFilters,
     setSelectionFilter,
     setStarRatingFilter,
-  } = useCulledAlbumFilters(gridPhotos, stats, lastCullFilters);
+  } = useCulledAlbumFilters(gridPhotos, stats, lastCullFilters, albumId);
 
-  const pendingUploadPhotos = useMemo(
-    () =>
-      actionPhotos.filter(photo => {
-        const source = getPhotoById(albumId, photo.photoId);
-        return source?.serverUploadStatus !== 'uploaded';
-      }),
-    [actionPhotos, albumId, albumPhotos],
-  );
+  const {picked: pickedPhotos, pending: pendingUploadPhotos} =
+    usePickedPhotos(albumPhotos);
+  const actionCount = pickedPhotos.length;
 
   const handleOpenPhotoDetail = useCallback(
     (photoId: string, faceIndex?: number) => {
@@ -306,22 +267,32 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
         preloadImage(resolveDetailDisplayUri(file)).catch(() => undefined);
       }
       photoDetailReturnIdRef.current = photoId;
-      navigation.navigate('CulledAlbumPhotoDetail', {
-        albumId,
-        photoId,
-        photoIds: filteredPhotos.map(photo => photo.photoId),
-        ...(typeof faceIndex === 'number' ? {faceIndex} : {}),
-      });
+      navigation.navigate(
+        'CulledAlbumPhotoDetail',
+        photoDetailParams(
+          albumId,
+          photoId,
+          gridView.photos.map(photo => photo.photoId),
+          faceIndex,
+        ),
+      );
     },
-    [albumId, filteredPhotos, navigation],
+    [albumId, gridView.photos, navigation],
   );
 
-  const handleKeyFacePress = useCallback(
-    (photoId: string, faceIndex?: number) => {
-      dismissKeyFaceTooltip();
-      handleOpenPhotoDetail(photoId, faceIndex);
-    },
-    [dismissKeyFaceTooltip, handleOpenPhotoDetail],
+  const {focusedPhotoId, handleCardPress, clearFocus} = useGridFocus(
+    gridView.photos,
+    handleOpenPhotoDetail,
+  );
+
+  const focusedPhoto = useCulledAlbumPhoto(albumId, focusedPhotoId ?? '');
+  const firstGridPhotoId = gridView.photos[0]?.photoId;
+  const previewPhoto = lookFlow.pickerVisible
+    ? selectPreviewPhoto(albumPhotos, focusedPhoto, firstGridPhotoId)
+    : undefined;
+  const focusedPanelPhoto = useMemo(
+    () => (focusedPhoto ? toFacesPanelPhoto(focusedPhoto) : null),
+    [focusedPhoto],
   );
 
   const handleDeletePhotoPress = useCallback(
@@ -357,10 +328,7 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
     if (photoIds.length === 0) {
       return;
     }
-    const selectedPhotos = albumPhotos.filter(photo =>
-      photoIds.includes(photo.photoId),
-    );
-    const sizeGb = estimateUploadSizeGb(selectedPhotos);
+    const sizeGb = estimateUploadSizeGb(pendingUploadPhotos);
     try {
       saveLastCullFilters(albumId, activeFilters);
       uploadModalDismissedRef.current = false;
@@ -376,7 +344,7 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
       );
       throw error;
     }
-  }, [actionPhotos, activeFilters, albumId, albumPhotos, startSelectedUpload]);
+  }, [activeFilters, albumId, pendingUploadPhotos, startSelectedUpload]);
 
   const handleCloseUploadModal = useCallback(() => {
     if (uploadPhase === 'uploading') {
@@ -401,14 +369,10 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
     handleCloseUploadModal();
   }, [albumLink, handleCloseUploadModal]);
 
-  const confirmUploadSizeGb = useMemo(() => {
-    const photoIds = new Set(actionPhotos.map(photo => photo.photoId));
-    return estimateUploadSizeGb(
-      albumPhotos.filter(photo => photoIds.has(photo.photoId)),
-    );
-  }, [actionPhotos, albumPhotos]);
-  // Plan gating is disabled for now — always present original-quality upload label.
-  const exportLabel = exportQualityLabel('original');
+  const confirmUploadSizeGb = useMemo(
+    () => estimateUploadSizeGb(pendingUploadPhotos),
+    [pendingUploadPhotos],
+  );
 
   const isApplyingLook = lookBake.status === 'baking';
   const byteProgress = useMemo(
@@ -427,7 +391,9 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
     ? lookBake.percent / 100
     : byteProgress.progress;
   const modalPhotoCount =
-    uploadPhase === 'confirm' ? actionCount : uploadSessionPhotoCount;
+    uploadPhase === 'confirm'
+      ? pendingUploadPhotos.length
+      : uploadSessionPhotoCount;
   const modalUploadSizeGb =
     uploadPhase === 'confirm' ? confirmUploadSizeGb : uploadSessionSizeGb;
   const sessionUploadBytes = modalUploadSizeGb * 1024 ** 3;
@@ -502,23 +468,11 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
     uploadModalDismissedRef.current = false;
   }, [albumId]);
 
-  const actionAlbumPhotos = useMemo(() => {
-    const photosById = new Map(
-      albumPhotos.map(photo => [photo.photoId, photo] as const),
-    );
-    return actionPhotos.flatMap(photo => {
-      const albumPhoto = photosById.get(photo.photoId);
-      return albumPhoto && albumPhoto.status === 'uploaded' ? [albumPhoto] : [];
-    });
-  }, [actionPhotos, albumPhotos]);
+  const actionAlbumPhotos = pickedPhotos;
   const exportPhotoCount = actionAlbumPhotos.length;
 
   const handleCullFiltersToggle = useCallback(() => {
     setCullFiltersExpanded(current => !current);
-  }, []);
-
-  const handleKeyFacesToggle = useCallback(() => {
-    setKeyFacesExpanded(current => !current);
   }, []);
 
   const handleAddPhotosPress = useCallback(() => {
@@ -550,51 +504,9 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
     setShowExportModal(true);
   }, [exportPhotoCount]);
 
-  const handleOpenApplyLook = useCallback(() => {
-    if (exportPhotoCount === 0) {
-      return;
-    }
-    setShowApplyLookModal(true);
-  }, [exportPhotoCount]);
-
-  const handleApplyLook = useCallback(
-    async (lookId: LookId, lookIntensity: number) => {
-      const photoIds = actionAlbumPhotos.map(photo => photo.photoId);
-      const photoCount = photoIds.length;
-      captureAppEvent('apply_look_started', {
-        albumId,
-        lookId,
-        lookIntensity,
-        photoCount,
-      });
-      try {
-        await cullingEngine.updateLook(albumId, photoIds, {
-          lookId,
-          lookIntensity,
-        });
-        captureAppEvent('apply_look_completed', {
-          albumId,
-          lookId,
-          lookIntensity,
-          photoCount,
-        });
-      } catch (error) {
-        console.error('[CulledAlbumDetailScreen] Failed to apply look', error);
-        captureAppEvent('apply_look_failed', {
-          albumId,
-          lookId,
-          lookIntensity,
-          photoCount,
-        });
-        throw error;
-      }
-    },
-    [albumId, actionAlbumPhotos],
-  );
-
   const sidebarActionProps = {
     onUploadSelected: () => {
-      if (actionCount === 0) {
+      if (pendingUploadPhotos.length === 0 || cullingBusy) {
         return;
       }
       uploadModalDismissedRef.current = false;
@@ -603,46 +515,23 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
     },
     onAddPhotos: handleAddPhotosPress,
     onExport: handleOpenExport,
-    onApplyLook: handleOpenApplyLook,
+    onEditPhotos: lookFlow.openFromEdit,
+    editPhotosRef: lookFlow.editPhotosRef,
     uploaded: cullingHasUploads,
-    uploadDisabled: actionCount === 0,
+    uploadDisabled: pendingUploadPhotos.length === 0 || cullingBusy,
+    uploadIncludesHidden: hasPickedOutsideView(pickedPhotos, gridView.photos),
+    photosReady: !loadingPhotos,
     addPhotosDisabled: cullingBusy,
     exportDisabled: exportPhotoCount === 0,
-    applyLookDisabled: exportPhotoCount === 0,
+    editPhotosDisabled: albumPhotos.length === 0,
   };
-
-  useEffect(() => {
-    syncScreenOrigin();
-  }, [cullFiltersExpanded, keyFacesExpanded, syncScreenOrigin]);
-
-  const keyFaceDisplayUrisKey = useMemo(
-    () =>
-      [...new Set(
-        keyFaces
-          .map(face => face.cropUri)
-          .filter((uri): uri is string => Boolean(uri)),
-      )].join('\0'),
-    [keyFaces],
-  );
-
-  useEffect(() => {
-    if (!keyFaceDisplayUrisKey) {
-      return;
-    }
-
-    preloadImages(keyFaceDisplayUrisKey.split('\0'), {concurrency: 8}).catch(
-      () => undefined,
-    );
-  }, [keyFaceDisplayUrisKey]);
 
   return (
     <UploadAwareModalShell {...shellProps}>
       <SafeAreaView style={styles.container}>
       <View style={styles.screenShell}>
         <View
-          ref={screenRootRef}
-          style={styles.screenRoot}
-          onLayout={syncScreenOrigin}>
+          style={styles.screenRoot}>
         <View
           style={styles.screenContent}
           pointerEvents={isBlockingModalOpen ? 'none' : 'auto'}>
@@ -689,7 +578,10 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
             starRatingFilter={starRatingFilter}
             onSelectionFilterChange={setSelectionFilter}
             onStarRatingFilterChange={setStarRatingFilter}
-
+            lookLabel={statusLookLabel}
+            changeLookDisabled={albumPhotos.length === 0}
+            onChangeLook={lookFlow.openFromChange}
+            changeLookRef={lookFlow.changeLookRef}
             isMobileLayout={isMobileLayout}
           />
         </View>
@@ -704,20 +596,18 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
             <CulledAlbumDetailSidebar
               isMobileLayout={isMobileLayout}
               totalPhotos={totalPhotos}
-              mySelectionsCount={selectedCount}
               actionCount={actionCount}
               selectionFilter={selectionFilter}
+              hasActiveFilter={hasActiveFilter}
               onSelectionFilterChange={setSelectionFilter}
+              onClearFilters={clearFilters}
               activeFilters={activeFilters}
               onToggleFilter={toggleFilter}
               filterCounts={filterCounts}
               cullFiltersExpanded={cullFiltersExpanded}
               onCullFiltersToggle={handleCullFiltersToggle}
-              keyFaces={keyFaces}
-              keyFacesExpanded={keyFacesExpanded}
-              onKeyFacesToggle={handleKeyFacesToggle}
-              onKeyFaceTooltipChange={handleKeyFaceTooltipChange}
-              onKeyFacePress={handleKeyFacePress}
+              focusedPhoto={focusedPanelPhoto}
+              aiSelection={aiSelectionProps}
               {...sidebarActionProps}
             />
           )}
@@ -732,57 +622,85 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
               }
               setMainContentWidth(width);
             }}>
-            {filteredPhotos.length === 0 ? (
+            {!loadingPhotos &&
+            gridView.photos.length === 0 &&
+            !gridView.filter.noResults ? (
               <View style={styles.emptyState}>
-                <IconNoPhoto width={40} height={40} />
-                <Text style={styles.emptyStateText}>No photos to show.</Text>
+                {selectionFilter !== 'selected' && (
+                  <IconNoPhoto width={40} height={40} />
+                )}
+                <Text style={styles.emptyStateText}>
+                  {selectionFilter === 'selected'
+                    ? PICK_PHOTOS_HINT
+                    : 'No photos to show.'}
+                </Text>
               </View>
             ) : (
-              <CulledAlbumPhotoGrid
-                photos={filteredPhotos}
-                albumId={albumId}
-                containerWidth={layoutWidth}
-                isMobileLayout={isMobileLayout}
-                canDeletePhoto={canDeletePhoto}
-                hoverEnabled={!isBlockingModalOpen && !cullingBusy}
-                deferHeavyMediaWork={cullingBusy}
-                contentContainerStyle={[
-                  styles.grid,
-                  isMobileLayout && styles.gridMobile,
-                ]}
-                onOpenDetail={handleOpenPhotoDetail}
-                onToggleSelection={toggleSelection}
-                onDeletePress={handleDeletePhotoPress}
-                onStarPress={updateStarRating}
-                onScrollInteractionStart={dismissKeyFaceTooltip}
-              />
+              <AlbumCustomLookContext.Provider value={customLookSource}>
+                <CulledAlbumGridWithSummary
+                  {...gridView}
+                  albumId={albumId}
+                  containerWidth={layoutWidth}
+                  isMobileLayout={isMobileLayout}
+                  canDeletePhoto={canDeletePhoto}
+                  hoverEnabled={!isBlockingModalOpen && !cullingBusy}
+                  deferHeavyMediaWork={cullingBusy}
+                  contentContainerStyle={[
+                    styles.grid,
+                    isMobileLayout && styles.gridMobile,
+                  ]}
+                  focusedPhotoId={focusedPhotoId}
+                  onCardPress={handleCardPress}
+                  onClearFocus={clearFocus}
+                  onOpenDetail={handleOpenPhotoDetail}
+                  onToggleSelection={toggleSelection}
+                  onDeletePress={handleDeletePhotoPress}
+                  onStarPress={updateStarRating}
+                />
+              </AlbumCustomLookContext.Provider>
             )}
           </View>
           {!isMobileLayout && (
             <CulledAlbumDetailSidebar
               isMobileLayout={isMobileLayout}
               totalPhotos={totalPhotos}
-              mySelectionsCount={selectedCount}
               actionCount={actionCount}
               selectionFilter={selectionFilter}
+              hasActiveFilter={hasActiveFilter}
               onSelectionFilterChange={setSelectionFilter}
+              onClearFilters={clearFilters}
               activeFilters={activeFilters}
               onToggleFilter={toggleFilter}
               filterCounts={filterCounts}
               cullFiltersExpanded={cullFiltersExpanded}
               onCullFiltersToggle={handleCullFiltersToggle}
-              keyFaces={keyFaces}
-              keyFacesExpanded={keyFacesExpanded}
-              onKeyFacesToggle={handleKeyFacesToggle}
-              onKeyFaceTooltipChange={handleKeyFaceTooltipChange}
-              onKeyFacePress={handleKeyFacePress}
+              focusedPhoto={focusedPanelPhoto}
+              aiSelection={aiSelectionProps}
               {...sidebarActionProps}
             />
           )}
         </View>
 
-        <UploadToast mode="analyze" albumId={albumId} />
-      <UploadToast mode="upload" albumId={albumId} />
+        <View style={styles.toastColumn} pointerEvents="box-none">
+          {aiSelectionFlow.status === 'updated' &&
+          aiSelectionFlow.recommendedCount !== null &&
+          aiSelectionFlow.lastAppliedLevel !== null ? (
+            <AiSelectionToast
+              variant="updated"
+              level={aiSelectionFlow.lastAppliedLevel}
+              count={aiSelectionFlow.recommendedCount}
+              onDismiss={aiSelectionFlow.dismiss}
+            />
+          ) : null}
+          {aiSelectionFlow.status === 'failed' ? (
+            <AiSelectionToast
+              variant="failed"
+              onDismiss={aiSelectionFlow.dismiss}
+            />
+          ) : null}
+          <UploadToast mode="analyze" albumId={albumId} />
+          <UploadToast mode="upload" albumId={albumId} />
+        </View>
           </>
         )}
         </View>
@@ -794,34 +712,78 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
         />
 
         <UploadSelectedModal
-          visible={showUploadModal}
-          phase={uploadPhase}
-          photoCount={modalPhotoCount}
-          uploadSizeGb={modalUploadSizeGb}
-          uploadedBytes={uploadedBytes}
-          totalUploadBytes={totalUploadBytes}
-          uploadProgress={uploadProgressValue}
-          isApplyingLook={isApplyingLook}
-          exportQualityLabel={exportLabel}
+          visible={
+            figmaReview
+              ? figmaReview.showModal
+              : showUploadModal
+          }
+          albumId={albumId}
+          phase={figmaReview?.phase ?? uploadPhase}
+          photoCount={figmaReview?.photoCount ?? modalPhotoCount}
+          uploadedCount={
+            figmaReview?.uploadedCount ?? batchCounts.completed
+          }
+          uploadSizeGb={figmaReview?.uploadSizeGb ?? modalUploadSizeGb}
+          uploadedBytes={figmaReview?.uploadedBytes ?? uploadedBytes}
+          totalUploadBytes={
+            figmaReview?.totalUploadBytes ?? totalUploadBytes
+          }
+          uploadProgress={
+            figmaReview?.uploadProgress ?? uploadProgressValue
+          }
+          isApplyingLook={
+            figmaReview?.isApplyingLook ?? isApplyingLook
+          }
+          bakeDiskFull={
+            figmaReview?.bakeDiskFull ??
+            (lookBake.status === 'failed' && lookBake.reason === 'diskFull'
+              ? {requiredBytes: lookBake.requiredBytes}
+              : undefined)
+          }
+          reviewPreflight={figmaReview?.preflight}
+          reviewFailures={figmaReview?.failures}
           onClose={handleCloseUploadModal}
           onUploadNow={handleStartUpload}
           onOpenAlbum={handleOpenAlbum}
+          onRetryStarted={() => setUploadPhase('uploading')}
         />
 
         <ExportPhotosModal
-          visible={showExportModal}
-          photoCount={exportPhotoCount}
+          visible={
+            exportFigmaReview
+              ? exportFigmaReview.showModal
+              : showExportModal
+          }
+          photoCount={
+            exportFigmaReview?.photoCount ?? exportPhotoCount
+          }
           albumId={albumId}
           albumName={albumName}
           selectedPhotos={actionAlbumPhotos}
+          customLook={customLook}
           onClose={() => setShowExportModal(false)}
+          review={
+            exportFigmaReview?.showModal ? exportFigmaReview : null
+          }
         />
 
         <ApplyLookModal
-          visible={showApplyLookModal}
-          selectedPhotos={actionAlbumPhotos}
-          onClose={() => setShowApplyLookModal(false)}
-          onApply={handleApplyLook}
+          visible={lookFlow.pickerVisible}
+          albumId={albumId}
+          albumName={albumName}
+          customLook={customLook}
+          previewPhoto={previewPhoto}
+          currentLookId={defaultLookId}
+          onUseLook={lookFlow.chooseLook}
+          onClose={lookFlow.close}
+        />
+
+        <ApplyLookScopeModal
+          visible={lookFlow.scopeVisible}
+          lookLabel={lookFlow.chosenLookLabel}
+          onApplyAll={lookFlow.applyAll}
+          onApplyNewOnly={lookFlow.applyNewOnly}
+          onClose={lookFlow.close}
         />
 
         <UploadModal
@@ -830,45 +792,6 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
           onSelect={handleAddPhotosSelected}
         />
 
-        {keyFaceTooltip && (
-          <View
-            pointerEvents="none"
-            style={[
-              styles.keyFaceTooltipHost,
-              {
-                top:
-                  keyFaceTooltip.placement === 'above'
-                    ? (keyFaceTooltip.topY ?? keyFaceTooltip.bottomY) -
-                      screenOrigin.y -
-                      6
-                    : keyFaceTooltip.bottomY - screenOrigin.y + 6,
-                left: keyFaceTooltip.centerX - screenOrigin.x,
-                transform:
-                  keyFaceTooltip.placement === 'above'
-                    ? [
-                        {translateX: -keyFaceTooltipWidth / 2},
-                        {translateY: -keyFaceTooltipHeight},
-                      ]
-                    : [{translateX: -keyFaceTooltipWidth / 2}],
-                opacity:
-                  keyFaceTooltipWidth > 0 &&
-                  (keyFaceTooltip.placement !== 'above' ||
-                    keyFaceTooltipHeight > 0)
-                    ? 1
-                    : 0,
-              },
-            ]}
-            onLayout={event => {
-              setKeyFaceTooltipWidth(event.nativeEvent.layout.width);
-              setKeyFaceTooltipHeight(event.nativeEvent.layout.height);
-            }}>
-            <FaceStatusTooltip
-              eyeMeta={keyFaceTooltip.eyeMeta}
-              focusMeta={keyFaceTooltip.focusMeta}
-              placement={keyFaceTooltip.placement}
-            />
-          </View>
-        )}
         </View>
       </View>
       <ProfileMenuPopup
@@ -881,6 +804,13 @@ export default function CulledAlbumDetailScreen({navigation, route}: Props) {
 }
 
 const styles = StyleSheet.create({
+  toastColumn: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    zIndex: 100,
+    alignItems: 'flex-start',
+  },
   container: {
     flex: 1,
     backgroundColor: colors.background,
@@ -946,9 +876,5 @@ const styles = StyleSheet.create({
   gridMobile: {
     paddingRight: 0,
     paddingVertical: 12,
-  },
-  keyFaceTooltipHost: {
-    position: 'absolute',
-    zIndex: 1000,
   },
 });

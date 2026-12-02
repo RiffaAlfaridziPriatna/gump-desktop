@@ -1,4 +1,19 @@
 import {act} from 'react-test-renderer';
+import {createStateStore} from '../src/lib/react/state';
+import type {CulledAlbumStoreState} from '../src/lib/culledAlbum/store';
+import type {CulledAlbumPhoto} from '../src/lib/culledAlbum/types';
+
+const mockStore = createStateStore<CulledAlbumStoreState>({
+  albums: {},
+  error: null,
+});
+const mockPhotos: CulledAlbumPhoto[] = [];
+jest.mock('@context/culledAlbum', () => ({
+  useCulledAlbumStore: (selector: (state: CulledAlbumStoreState) => unknown) =>
+    require('../src/lib/react/state').useStateStore(mockStore, selector),
+  useCulledAlbumPhotosState: () => mockPhotos,
+}));
+
 import {useCulledAlbumFilters} from '../src/hooks/useCulledAlbumFilters';
 import {useThrottledValue} from '../src/hooks/useThrottledValue';
 import {CulledAlbumGridPhoto} from '../src/components/culling/CulledAlbumPhotoGrid';
@@ -32,6 +47,7 @@ describe('useThrottledValue', () => {
 });
 
 describe('useCulledAlbumFilters', () => {
+  const ALBUM_ID = 'album-1';
   const photos: CulledAlbumGridPhoto[] = [
     {
       photoId: 'keep',
@@ -58,7 +74,7 @@ describe('useCulledAlbumFilters', () => {
     },
   ];
 
-  it('defaults to AI selected + maybe and reports stats-backed counts', () => {
+  it('starts with no active filter and reports stats-backed counts', () => {
     const hook = renderHook(() =>
       useCulledAlbumFilters(photos, {
         totalPhotos: 3,
@@ -68,41 +84,41 @@ describe('useCulledAlbumFilters', () => {
         blurred: 1,
         closedEyes: 0,
         duplicated: 0,
-      }),
+      }, undefined, ALBUM_ID),
     );
 
-    expect(hook.result.current.filteredPhotos.map(photo => photo.photoId)).toEqual([
+    expect(hook.result.current.gridView.photos.map(photo => photo.photoId)).toEqual([
       'keep',
+      'blur',
+      'unanalyzed',
     ]);
-    expect(hook.result.current.selectedCount).toBe(1);
     expect(hook.result.current.filterCounts.blurred).toBe(1);
     hook.unmount();
   });
 
   it('can show blurred photos after toggling that filter on', () => {
-    const hook = renderHook(() => useCulledAlbumFilters(photos, null));
+    const hook = renderHook(() => useCulledAlbumFilters(photos, null, undefined, ALBUM_ID));
 
     act(() => {
       hook.result.current.toggleFilter('blurred');
     });
 
-    expect(hook.result.current.filteredPhotos.map(photo => photo.photoId)).toEqual([
-      'keep',
+    expect(hook.result.current.gridView.photos.map(photo => photo.photoId)).toEqual([
       'blur',
     ]);
     hook.unmount();
   });
 
   it('applies star rating and selection grid filters', () => {
-    const hook = renderHook(() => useCulledAlbumFilters(photos, null));
+    const hook = renderHook(() => useCulledAlbumFilters(photos, null, undefined, ALBUM_ID));
 
     act(() => {
       hook.result.current.setStarRatingFilter([1]);
       hook.result.current.setSelectionFilter('unselected');
     });
 
-    expect(hook.result.current.filteredPhotos.map(photo => photo.photoId)).toEqual(
-      [],
+    expect(hook.result.current.gridView.photos.map(photo => photo.photoId)).toEqual(
+      ['blur'],
     );
 
     act(() => {
@@ -111,7 +127,7 @@ describe('useCulledAlbumFilters', () => {
       hook.result.current.toggleFilter('blurred');
     });
 
-    expect(hook.result.current.filteredPhotos.map(photo => photo.photoId)).toEqual([
+    expect(hook.result.current.gridView.photos.map(photo => photo.photoId)).toEqual([
       'blur',
     ]);
     hook.unmount();

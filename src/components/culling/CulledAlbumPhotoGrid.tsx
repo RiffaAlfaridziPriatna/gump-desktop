@@ -17,28 +17,38 @@ import {
 import {isUsableThumbnailUri} from '@lib/storage/localStorage';
 import type {LookId} from '@lib/look/types';
 import {APIResponse} from '@services/api';
-import {
-  CulledAlbumPhotoCard,
-  CulledAlbumPhotoCardProps,
-} from '@components/culling/CulledAlbumPhotoCard';
+import type {CulledAlbumPhotoCardProps} from '@components/culling/CulledAlbumPhotoCard';
 import {
   CulledAlbumImageLoadContext,
   createCulledAlbumImageLoadStore,
   type CulledAlbumImageLoadStore,
 } from '@components/culling/culledAlbumImageLoad';
 import {
+  buildRows,
+  createGetItemLayout,
+  GRID_COLUMNS,
+  keepKnownPhotos,
+  photoRowHeight,
+  sectionsLayoutKey,
+  type CulledAlbumGridSection,
+  type GridRow,
+} from '@components/culling/culledAlbumGridRows';
+import {CulledAlbumPhotoRowView} from '@components/culling/CulledAlbumPhotoRowView';
+import {SimilarShotGroupHeader} from '@components/culling/SimilarShotGroupHeader';
+import {
   useCallback,
   useEffect,
   useMemo,
   useRef,
-  memo,
 } from 'react';
 import {
+  findNodeHandle,
   FlatList,
   ListRenderItemInfo,
   Platform,
   StyleProp,
   StyleSheet,
+  UIManager,
   View,
   ViewStyle,
   ViewToken,
@@ -48,12 +58,13 @@ export type CulledAlbumGridPhoto = {
   photoId: string;
   analysis?: APIResponse.CullingPhoto;
   lookId?: LookId | null;
-  lookIntensity?: number | null;
   disabled: boolean;
 };
 
 type CulledAlbumPhotoGridProps = {
   photos: CulledAlbumGridPhoto[];
+  /** Optional; order comes from the sections, photos not in `photos` are skipped. */
+  sections?: CulledAlbumGridSection[];
   albumId: string;
   containerWidth: number;
   isMobileLayout: boolean;
@@ -65,6 +76,12 @@ type CulledAlbumPhotoGridProps = {
    */
   deferHeavyMediaWork?: boolean;
   contentContainerStyle?: StyleProp<ViewStyle>;
+  /** Flat-grid badge count; leave undefined where the view already shows it. */
+  getSimilarShotCount?: (photoId: string) => number | undefined;
+  focusedPhotoId?: string | null;
+  onCardPress: CulledAlbumPhotoCardProps['onCardPress'];
+  /** Click on empty grid area. */
+  onClearFocus?: () => void;
   onOpenDetail: CulledAlbumPhotoCardProps['onOpenDetail'];
   onToggleSelection: CulledAlbumPhotoCardProps['onToggleSelection'];
   onDeletePress: CulledAlbumPhotoCardProps['onDeletePress'];
@@ -72,11 +89,7 @@ type CulledAlbumPhotoGridProps = {
   onScrollInteractionStart?: () => void;
 };
 
-const COLUMNS = 3;
-const THUMBNAIL_ASPECT_RATIO = 3 / 2;
-const GRID_GAP = 16;
-const CARD_INTERNAL_GAP = 8;
-const CARD_INFO_ROW_HEIGHT = 28;
+const COLUMNS = GRID_COLUMNS;
 const VISIBLE_PADDING = SCROLL_GRID_VISIBLE_PADDING;
 const SCROLL_END_DELAY_MS = 150;
 const SCROLLBAR_GUTTER = 24;
@@ -88,99 +101,37 @@ const IDLE_IMAGE_LOAD_SEED = 24;
 const IDLE_IMAGE_LOAD_PAD_ROWS = 2;
 /** Busy gate pad: tight admission after scroll settles. */
 const BUSY_IMAGE_LOAD_PAD_ROWS = 1;
-/** Above this, shrink idle FlatList window (heavy interactive cards). */
-const LARGE_ALBUM_PHOTO_THRESHOLD = 120;
 
-type GridListItem = {
-  photoId: string;
-  index: number;
-};
+const isDesktopPlatform =
+  Platform.OS === 'macos' || Platform.OS === 'windows';
+/** Bubbling (3) so Windows marks Escape handled on this focused view. */
+const HANDLED_BUBBLING = 3;
+const escapeKeyDownEvents =
+  Platform.OS === 'windows'
+    ? [{code: 'Escape', handledEventPhase: HANDLED_BUBBLING}]
+    : [{key: 'Escape'}];
 
-type GridRow = {
-  key: string;
-  rowIndex: number;
-  cells: GridListItem[];
-};
-
-type CulledAlbumPhotoRowViewProps = {
-  row: GridRow;
-  albumId: string;
-  cardWidth: number;
-  canDeletePhoto: boolean;
-  isMobileLayout: boolean;
-  deferHeavyMediaWork: boolean;
-  onOpenDetail: CulledAlbumPhotoCardProps['onOpenDetail'];
-  onToggleSelection: CulledAlbumPhotoCardProps['onToggleSelection'];
-  onDeletePress: CulledAlbumPhotoCardProps['onDeletePress'];
-  onStarPress: CulledAlbumPhotoCardProps['onStarPress'];
-};
-
-const CulledAlbumPhotoRowView = memo(
-  function CulledAlbumPhotoRowView({
-    row,
-    albumId,
-    cardWidth,
-    canDeletePhoto,
-    isMobileLayout,
-    deferHeavyMediaWork,
-    onOpenDetail,
-    onToggleSelection,
-    onDeletePress,
-    onStarPress,
-  }: CulledAlbumPhotoRowViewProps) {
-    return (
-      <View style={[styles.row, {marginBottom: GRID_GAP, gap: GRID_GAP}]}>
-        {row.cells.map(cell => (
-          <CulledAlbumPhotoCard
-            key={cell.photoId}
-            albumId={albumId}
-            photoId={cell.photoId}
-            cardWidth={cardWidth}
-            canDeletePhoto={canDeletePhoto}
-            isMobileLayout={isMobileLayout}
-            deferHeavyMediaWork={deferHeavyMediaWork}
-            onOpenDetail={onOpenDetail}
-            onToggleSelection={onToggleSelection}
-            onDeletePress={onDeletePress}
-            onStarPress={onStarPress}
-          />
-        ))}
-        {row.cells.length < COLUMNS &&
-          Array.from({length: COLUMNS - row.cells.length}).map((_, fillerIndex) => (
-            <View
-              key={`filler-${row.rowIndex}-${fillerIndex}`}
-              style={{width: cardWidth}}
-            />
-          ))}
-      </View>
-    );
-  },
-  (prev, next) =>
-    prev.row === next.row &&
-    prev.albumId === next.albumId &&
-    prev.cardWidth === next.cardWidth &&
-    prev.canDeletePhoto === next.canDeletePhoto &&
-    prev.isMobileLayout === next.isMobileLayout &&
-    prev.deferHeavyMediaWork === next.deferHeavyMediaWork,
-);
-
-function buildRows(photoIds: string[]): GridRow[] {
-  const rows: GridRow[] = [];
-
-  for (let index = 0; index < photoIds.length; index += COLUMNS) {
-    const rowPhotoIds = photoIds.slice(index, index + COLUMNS);
-    const rowIndex = index / COLUMNS;
-    rows.push({
-      key: `row-${rowIndex}:${rowPhotoIds.join(',')}`,
-      rowIndex,
-      cells: rowPhotoIds.map((photoId, columnIndex) => ({
-        photoId,
-        index: index + columnIndex,
-      })),
-    });
+/** Prefer UIManager.focus — host `.focus()` can crash macOS via TextInputState. */
+function focusDesktopView(node: View | null) {
+  if (!node || !isDesktopPlatform) {
+    return;
   }
-
-  return rows;
+  const reactTag = findNodeHandle(node);
+  if (reactTag == null) {
+    return;
+  }
+  if (Platform.OS === 'windows') {
+    try {
+      UIManager.dispatchViewManagerCommand(reactTag, 'focus', []);
+    } catch {
+      // View keyDownEvents still work when the host already has focus.
+    }
+    return;
+  }
+  const focus = (
+    UIManager as typeof UIManager & {focus?: (tag: number) => void}
+  ).focus;
+  focus?.(reactTag);
 }
 
 function photoIdsNeedingThumbnail(
@@ -195,6 +146,7 @@ function photoIdsNeedingThumbnail(
 
 export function CulledAlbumPhotoGrid({
   photos,
+  sections,
   albumId,
   containerWidth,
   isMobileLayout,
@@ -202,6 +154,10 @@ export function CulledAlbumPhotoGrid({
   hoverEnabled = true,
   deferHeavyMediaWork = false,
   contentContainerStyle,
+  getSimilarShotCount,
+  focusedPhotoId,
+  onCardPress,
+  onClearFocus,
   onOpenDetail,
   onToggleSelection,
   onDeletePress,
@@ -210,9 +166,38 @@ export function CulledAlbumPhotoGrid({
 }: CulledAlbumPhotoGridProps) {
   const hoverStoreRef = useRef(createCulledAlbumPhotoHoverStore());
   const listRef = useRef<FlatList<GridRow>>(null);
+  const keyboardHostRef = useRef<View>(null);
   const scrollEndTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isScrollActiveRef = useRef(false);
   const onScrollInteractionStartRef = useRef(onScrollInteractionStart);
+  const onClearFocusRef = useRef(onClearFocus);
+  onClearFocusRef.current = onClearFocus;
+  const focusedPhotoIdRef = useRef(focusedPhotoId);
+  focusedPhotoIdRef.current = focusedPhotoId;
+
+  const claimKeyboardFocus = useCallback(() => {
+    focusDesktopView(keyboardHostRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!focusedPhotoId || !isDesktopPlatform) {
+      return;
+    }
+    const frameId = requestAnimationFrame(claimKeyboardFocus);
+    return () => cancelAnimationFrame(frameId);
+  }, [focusedPhotoId, claimKeyboardFocus]);
+
+  const handleKeyDown = useCallback((event: unknown) => {
+    if (!onClearFocusRef.current || !focusedPhotoIdRef.current) {
+      return;
+    }
+    const native = (
+      event as {nativeEvent?: {key?: string; code?: string}}
+    ).nativeEvent;
+    if (native?.key === 'Escape' || native?.code === 'Escape') {
+      onClearFocusRef.current();
+    }
+  }, []);
   const lastPreloadRangeRef = useRef('');
   const lastHydrateRangeRef = useRef('');
   const lastThumbnailRangeRef = useRef('');
@@ -224,7 +209,14 @@ export function CulledAlbumPhotoGrid({
   const deferHeavyMediaWorkRef = useRef(deferHeavyMediaWork);
   deferHeavyMediaWorkRef.current = deferHeavyMediaWork;
 
-  const photoIdsKey = photos.map(photo => photo.photoId).join('\0');
+  const photosKey = photos.map(photo => photo.photoId).join('\0');
+  const visibleSections = useMemo(
+    () => sections && keepKnownPhotos(sections, photosKey),
+    [sections, photosKey],
+  );
+  const photoIdsKey = visibleSections
+    ? visibleSections.flatMap(section => section.photoIds).join('\0')
+    : photosKey;
   const photoIds = useMemo(
     () => (photoIdsKey ? photoIdsKey.split('\0') : []),
     [photoIdsKey],
@@ -253,10 +245,7 @@ export function CulledAlbumPhotoGrid({
           containerWidth - (isMobileLayout ? 0 : SCROLLBAR_GUTTER),
         )
       : 0;
-  const cardWidth =
-    gridWidth > GRID_GAP * (COLUMNS - 1)
-      ? (gridWidth - GRID_GAP * (COLUMNS - 1)) / COLUMNS
-      : 0;
+  const cardWidth = gridWidth / COLUMNS;
 
   const lastGoodCardWidthRef = useRef(cardWidth);
   if (cardWidth > 0) {
@@ -264,13 +253,15 @@ export function CulledAlbumPhotoGrid({
   }
   const renderCardWidth =
     cardWidth > 0 ? cardWidth : lastGoodCardWidthRef.current;
-  const thumbnailHeight = renderCardWidth / THUMBNAIL_ASPECT_RATIO;
-  const itemHeight =
-    thumbnailHeight + CARD_INTERNAL_GAP + CARD_INFO_ROW_HEIGHT;
-  const rowHeight = itemHeight + GRID_GAP;
-
-  const rows = useMemo(() => buildRows(photoIds), [photoIds]);
-
+  const rowHeight = photoRowHeight(renderCardWidth);
+  const sectionsRef = useRef(visibleSections);
+  sectionsRef.current = visibleSections;
+  const layoutKey = sectionsLayoutKey(visibleSections);
+  const rows = useMemo(
+    () => buildRows(photoIds, sectionsRef.current),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- layoutKey: rebuild on structure, not header text
+    [photoIds, layoutKey],
+  );
   const prevPhotoIdsKeyRef = useRef(photoIdsKey);
   useEffect(() => {
     if (prevPhotoIdsKeyRef.current === photoIdsKey) {
@@ -291,13 +282,9 @@ export function CulledAlbumPhotoGrid({
     }
   }, [imageLoadStore, photoIds, photoIdsKey]);
 
-  const getItemLayout = useCallback(
-    (_data: ArrayLike<GridRow> | null | undefined, index: number) => ({
-      length: rowHeight,
-      offset: rowHeight * index,
-      index,
-    }),
-    [rowHeight],
+  const getItemLayout = useMemo(
+    () => createGetItemLayout(rows, rowHeight),
+    [rows, rowHeight],
   );
 
   const clearScrollEndTimer = useCallback(() => {
@@ -448,7 +435,9 @@ export function CulledAlbumPhotoGrid({
   const handleViewableItemsChanged = useCallback(
     ({viewableItems}: {viewableItems: ViewToken<GridRow>[]}) => {
       const indices = viewableItems.flatMap(
-        token => token.item?.cells.map(cell => cell.index) ?? [],
+        token => token.item?.kind === 'photos'
+          ? token.item.cells.map(cell => cell.index)
+          : [],
       );
 
       if (indices.length === 0) {
@@ -502,44 +491,51 @@ export function CulledAlbumPhotoGrid({
   ]).current;
 
   const renderRow = useCallback(
-    ({item: row}: ListRenderItemInfo<GridRow>) => (
-      <CulledAlbumPhotoRowView
-        row={row}
-        albumId={albumId}
-        cardWidth={renderCardWidth}
-        canDeletePhoto={canDeletePhoto}
-        isMobileLayout={isMobileLayout}
-        deferHeavyMediaWork={deferHeavyMediaWork}
-        onOpenDetail={onOpenDetail}
-        onToggleSelection={onToggleSelection}
-        onDeletePress={onDeletePress}
-        onStarPress={onStarPress}
-      />
-    ),
+    ({item: row}: ListRenderItemInfo<GridRow>) =>
+      row.kind === 'header' ? (
+        <SimilarShotGroupHeader
+          section={visibleSections?.find(s => s.key === row.sectionKey)}
+          isFirst={row.rowIndex === 0}
+        />
+      ) : (
+        <CulledAlbumPhotoRowView
+          row={row}
+          albumId={albumId}
+          cardWidth={renderCardWidth}
+          canDeletePhoto={canDeletePhoto}
+          isMobileLayout={isMobileLayout}
+          deferHeavyMediaWork={deferHeavyMediaWork}
+          getSimilarShotCount={getSimilarShotCount}
+          focusedPhotoId={focusedPhotoId}
+          onCardPress={onCardPress}
+          onOpenDetail={onOpenDetail}
+          onToggleSelection={onToggleSelection}
+          onDeletePress={onDeletePress}
+          onStarPress={onStarPress}
+        />
+      ),
     [
       albumId,
       canDeletePhoto,
       deferHeavyMediaWork,
+      getSimilarShotCount,
+      focusedPhotoId,
+      onCardPress,
       renderCardWidth,
       isMobileLayout,
       onDeletePress,
       onOpenDetail,
       onStarPress,
       onToggleSelection,
+      visibleSections,
     ],
   );
 
-  const isLargeAlbum = photoIds.length >= LARGE_ALBUM_PHOTO_THRESHOLD;
-  const windowSize = deferHeavyMediaWork
-    ? 3
-    : Platform.OS === 'windows'
-      ? 3
-      : isLargeAlbum
-        ? 4
-        : 7;
-  const maxToRenderPerBatch = deferHeavyMediaWork || isLargeAlbum ? 3 : 6;
-  const updateCellsBatchingPeriod =
-    deferHeavyMediaWork || isLargeAlbum ? 100 : 50;
+  // Heavy interactive cards: always use the tight FlatList profile.
+  const windowSize =
+    deferHeavyMediaWork || Platform.OS === 'windows' ? 3 : 4;
+  const maxToRenderPerBatch = 3;
+  const updateCellsBatchingPeriod = 100;
 
   if (photos.length === 0) {
     return null;
@@ -552,27 +548,39 @@ export function CulledAlbumPhotoGrid({
   return (
     <CulledAlbumPhotoHoverContext.Provider value={hoverStoreRef.current}>
       <CulledAlbumImageLoadContext.Provider value={imageLoadStore}>
-        <FlatList
-          ref={listRef}
-          data={rows}
-          keyExtractor={item => item.key}
-          renderItem={renderRow}
-          getItemLayout={getItemLayout}
-          contentContainerStyle={contentContainerStyle}
+        <View
+          ref={keyboardHostRef}
+          accessible={false}
           style={styles.list}
-          initialNumToRender={6}
-          maxToRenderPerBatch={maxToRenderPerBatch}
-          windowSize={windowSize}
-          updateCellsBatchingPeriod={updateCellsBatchingPeriod}
-          removeClippedSubviews={false}
-          showsVerticalScrollIndicator
-          onScroll={handleScroll}
-          onScrollBeginDrag={handleScrollBegin}
-          onScrollEndDrag={handleScrollEnd}
-          onMomentumScrollEnd={handleScrollEnd}
-          scrollEventThrottle={16}
-          viewabilityConfigCallbackPairs={viewabilityConfigCallbackPairs}
-        />
+          tabIndex={0}
+          focusable
+          enableFocusRing={false}
+          onKeyDown={handleKeyDown}
+          keyDownEvents={escapeKeyDownEvents}
+          onStartShouldSetResponder={() => true}
+          onResponderRelease={onClearFocus}>
+          <FlatList
+            ref={listRef}
+            data={rows}
+            keyExtractor={item => item.key}
+            renderItem={renderRow}
+            getItemLayout={getItemLayout}
+            contentContainerStyle={contentContainerStyle}
+            style={styles.list}
+            initialNumToRender={6}
+            maxToRenderPerBatch={maxToRenderPerBatch}
+            windowSize={windowSize}
+            updateCellsBatchingPeriod={updateCellsBatchingPeriod}
+            removeClippedSubviews={false}
+            showsVerticalScrollIndicator
+            onScroll={handleScroll}
+            onScrollBeginDrag={handleScrollBegin}
+            onScrollEndDrag={handleScrollEnd}
+            onMomentumScrollEnd={handleScrollEnd}
+            scrollEventThrottle={16}
+            viewabilityConfigCallbackPairs={viewabilityConfigCallbackPairs}
+          />
+        </View>
       </CulledAlbumImageLoadContext.Provider>
     </CulledAlbumPhotoHoverContext.Provider>
   );
@@ -581,8 +589,5 @@ export function CulledAlbumPhotoGrid({
 const styles = StyleSheet.create({
   list: {
     flex: 1,
-  },
-  row: {
-    flexDirection: 'row',
   },
 });

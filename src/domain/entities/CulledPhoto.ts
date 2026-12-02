@@ -1,9 +1,4 @@
-import {
-  DEFAULT_LOOK_INTENSITY,
-  isLookId,
-  normalizeLookIntensity,
-  type LookId,
-} from '@lib/look/types';
+import {isLookId, type LookId} from '../valueObjects/Look';
 import {FileAsset} from '../valueObjects/FileAsset';
 import {Face} from '../valueObjects/Face';
 import {AnalysisStatus, UploadStatus, ServerUploadStatus} from '../valueObjects/Status';
@@ -29,11 +24,11 @@ export class CulledPhoto {
   private _serverUploadStatus: ServerUploadStatus;
   private _serverUploadProgress: number;
   private _serverUploadError: string | null;
+  private _serverUploadCause: string | null;
 
   private _selected: boolean;
   private _starRating: number | null;
   private _lookId: LookId;
-  private _lookIntensity: number;
   private _aiSelected: boolean;
   private _maybe: boolean;
   private _blurred: boolean;
@@ -59,10 +54,10 @@ export class CulledPhoto {
     serverUploadStatus?: ServerUploadStatus;
     serverUploadProgress?: number;
     serverUploadError?: string | null;
+    serverUploadCause?: string | null;
     selected?: boolean;
     starRating?: number | null;
     lookId?: LookId;
-    lookIntensity?: number;
     aiSelected?: boolean;
     maybe?: boolean;
     blurred?: boolean;
@@ -90,13 +85,11 @@ export class CulledPhoto {
     this._serverUploadStatus = data.serverUploadStatus ?? 'idle';
     this._serverUploadProgress = data.serverUploadProgress ?? 0;
     this._serverUploadError = data.serverUploadError ?? null;
+    this._serverUploadCause = data.serverUploadCause ?? null;
 
     this._selected = data.selected ?? false;
     this._starRating = data.starRating ?? null;
     this._lookId = data.lookId ?? 'original';
-    this._lookIntensity = normalizeLookIntensity(
-      data.lookIntensity ?? DEFAULT_LOOK_INTENSITY,
-    );
     this._aiSelected = data.aiSelected ?? false;
     this._maybe = data.maybe ?? false;
     this._blurred = data.blurred ?? false;
@@ -158,6 +151,10 @@ export class CulledPhoto {
     return this._serverUploadError;
   }
 
+  get serverUploadCause(): string | null {
+    return this._serverUploadCause;
+  }
+
   get selected(): boolean {
     return this._selected;
   }
@@ -168,10 +165,6 @@ export class CulledPhoto {
 
   get lookId(): LookId {
     return this._lookId;
-  }
-
-  get lookIntensity(): number {
-    return this._lookIntensity;
   }
 
   get aiSelected(): boolean {
@@ -263,15 +256,15 @@ export class CulledPhoto {
     this._starRating = rating;
   }
 
-  setLook(lookId: LookId, intensity: number): void {
+  setLook(lookId: LookId): void {
     this._lookId = lookId;
-    this._lookIntensity = normalizeLookIntensity(intensity);
   }
 
   startServerUpload(): void {
     this._serverUploadStatus = 'uploading';
     this._serverUploadProgress = 0;
     this._serverUploadError = null;
+    this._serverUploadCause = null;
   }
 
   updateServerUploadProgress(progress: number): void {
@@ -282,6 +275,7 @@ export class CulledPhoto {
     this._serverUploadStatus = 'uploaded';
     this._serverUploadProgress = 100;
     this._serverUploadError = null;
+    this._serverUploadCause = null;
   }
 
   markServerUploadFailed(error: string): void {
@@ -319,10 +313,10 @@ export class CulledPhoto {
       serverUploadStatus: this._serverUploadStatus,
       serverUploadProgress: this._serverUploadProgress,
       serverUploadError: this._serverUploadError,
+      serverUploadCause: this._serverUploadCause,
       selected: this._selected,
       starRating: this._starRating,
       lookId: this._lookId,
-      lookIntensity: this._lookIntensity,
       aiSelected: this._aiSelected,
       maybe: this._maybe,
       blurred: this._blurred,
@@ -351,12 +345,10 @@ export class CulledPhoto {
       serverUploadStatus: data.serverUploadStatus,
       serverUploadProgress: data.serverUploadProgress,
       serverUploadError: data.serverUploadError,
+      serverUploadCause: data.serverUploadCause,
       selected: data.selected,
       starRating: data.starRating,
       lookId: isLookId(data.lookId) ? data.lookId : 'original',
-      lookIntensity: normalizeLookIntensity(
-        data.lookIntensity ?? DEFAULT_LOOK_INTENSITY,
-      ),
       aiSelected: data.aiSelected,
       maybe: data.maybe,
       blurred: data.blurred,
