@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-umask 077
+# Keep 022 so xcodebuild/codesign emit world-readable bundle files for App Store .pkg;
+# RUN_DIR stays 0700 via mktemp -d.
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"

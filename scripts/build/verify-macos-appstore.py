@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import stat
 import subprocess
 import sys
 from xml.parsers.expat import ExpatError
@@ -36,6 +37,12 @@ def verify_archive(archive):
     for entry in app.rglob("*"):
         updater = entry.name.lower() in {"sparkle.framework", "sparkle", "downloader.xpc", "installer.xpc", "installerlauncher.xpc", "updater.app", "autoupdate"}
         require(not updater, "Sparkle framework/helper remains in the archive.")
+        mode = entry.lstat().st_mode
+        if not stat.S_ISLNK(mode):
+            require(
+                bool(mode & stat.S_IROTH),
+                f"Archive entry is not world-readable (will fail App Store .pkg validation): {entry.relative_to(app)}",
+            )
 
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True, capture_output=True)
     signed = subprocess.run(["codesign", "-d", "--entitlements", ":-", str(app)], check=True, capture_output=True)

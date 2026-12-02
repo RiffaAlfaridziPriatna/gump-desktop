@@ -132,6 +132,11 @@ if os.environ.get("SPARKLE_PAYLOAD"):
     (app / "Frameworks/Sparkle.framework").mkdir(parents=True)
 if os.environ.get("SPARKLE_HELPER"):
     (app / "XPCServices" / os.environ["SPARKLE_HELPER"]).mkdir(parents=True)
+if os.environ.get("UNREADABLE_FILE"):
+    unreadable = app / "_CodeSignature/CodeResources"
+    unreadable.parent.mkdir(parents=True, exist_ok=True)
+    unreadable.write_text("fixture")
+    os.chmod(unreadable, 0o600)
 `,
       true,
     );
@@ -233,6 +238,7 @@ if os.environ.get("SPARKLE_HELPER"):
     { NO_SANDBOX: '1' },
     { SIGNATURE_FAIL: '1' },
     { WRONG_TEAM: '1' },
+    { UNREADABLE_FILE: '1' },
   ])('invalid archive prevents upload: %o', overrides => {
     expect(run([], overrides).status).not.toBe(0);
     expect(trace()).toEqual(['archive']);
