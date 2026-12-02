@@ -401,10 +401,17 @@ describe('UploadSelectedModal cloud storage states', () => {
       n => n.props.accessibilityLabel === 'Choose fewer photos' && n.props.hitSlop,
     );
     expect(textNode.props.hitSlop).toEqual({top: 10, bottom: 10, left: 8, right: 8});
-    const column = renderer.root.find(
-      n => n.type === 'View' && StyleSheet.flatten(n.props.style)?.width === 456,
-    );
-    expect(StyleSheet.flatten(column.props.style)).toMatchObject({
+    const column = renderer.root
+      .findAll(
+        n => n.type === 'View' && StyleSheet.flatten(n.props.style)?.width === 480,
+      )
+      .find(n =>
+        n.children.some(
+          c => typeof c !== 'string' && c.props.label === 'Choose fewer photos',
+        ),
+      );
+    expect(StyleSheet.flatten(column?.props.style)).toMatchObject({
+      width: 480,
       alignItems: 'center',
       gap: 12,
     });
