@@ -17,6 +17,7 @@
     "build:macos:local": "bash scripts/build.sh macos app local",
     "build:macos:zip": "bash scripts/build.sh macos zip",
     "build:macos:distribute": "bash scripts/build.sh macos distribute",
+    "build:macos:appstore": "bash scripts/build.sh macos appstore",
     "build:windows": "node scripts/build-windows.mjs zip",
     "build:windows:zip": "node scripts/build-windows.mjs zip",
     "build:windows:staging": "node scripts/build-windows.mjs zip staging",

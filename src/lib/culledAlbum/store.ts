@@ -13,6 +13,12 @@ import {
 import {captureAppEvent} from '@lib/observability/posthogClient';
 import {reportError} from '@lib/observability/reportError';
 import {createStateStore} from '@lib/react/state';
+import {isLookId, type CustomLook, type LookId} from '@lib/look/types';
+import {
+  DEFAULT_AI_SELECTION_LEVEL,
+  isAiSelectionLevel,
+  type AiSelectionLevel,
+} from '@domain/valueObjects/AiSelection';
 import {FileAsset} from '@services/upload/types';
 import {Platform} from 'react-native';
 import {mergeAlbumPhotos, mergeWithMemoryAlbum} from './merge';
@@ -38,7 +44,11 @@ import {
   hydratePhotos,
   setPhotoOrder,
 } from './photoLoader';
-import {finishLocalImportQueue, getAlbumQueueState, hasActiveQueueWork, setQueueOperationStatus} from './uploadQueueStore';
+import {beginServerUploadQueue, finishLocalImportQueue, finishServerUploadQueue, getAlbumQueueState, hasActiveQueueWork} from './uploadQueueStore';
+import {
+  captureServerUploadRetried,
+  selectRetryablePhotos,
+} from './serverUploadRetry';
 import {
   countServerUploadBatchItems,
   getServerUploadBatchPhotos,
@@ -593,6 +603,121 @@ export function saveLastCullFilters(
   });
 }
 
+export async function setAlbumDefaultLook(
+  albumId: string,
+  lookId: LookId,
+): Promise<void> {
+  const next: LookId = isLookId(lookId) ? lookId : 'original';
+  culledAlbumStore.setState(state => {
+    const entry = state.albums[albumId];
+    if (entry) {
+      entry.defaultLookId = next;
+    }
+  });
+  await persistAlbum(albumId);
+}
+
+/**
+ * Replaces the album's user preset and persists. On a persist failure the
+ * previous preset is restored and the error rethrown. Returns the previous one.
+ */
+export async function setAlbumCustomLook(
+  albumId: string,
+  customLook: CustomLook,
+): Promise<CustomLook | null> {
+  const album = getAlbumFromState(albumId);
+  if (!album) {
+    throw new Error('Album not found');
+  }
+  const previous = album.customLook ?? null;
+  culledAlbumStore.setState(state => {
+    const entry = state.albums[albumId];
+    if (entry) {
+      entry.customLook = customLook;
+    }
+  });
+  try {
+    await persistAlbum(albumId);
+  } catch (error) {
+    culledAlbumStore.setState(state => {
+      const entry = state.albums[albumId];
+      if (entry) {
+        entry.customLook = previous;
+      }
+    });
+    throw error;
+  }
+  return previous;
+}
+
+/**
+ * Removes the album's user preset and, when it was the album look, falls back
+ * to original. Persists; on a persist failure both fields are restored and the
+ * error rethrown. Returns the removed preset, or null when there was none.
+ */
+export async function clearAlbumCustomLook(
+  albumId: string,
+): Promise<CustomLook | null> {
+  const album = getAlbumFromState(albumId);
+  if (!album) {
+    throw new Error('Album not found');
+  }
+  const previous = album.customLook ?? null;
+  if (!previous) {
+    return null;
+  }
+  const previousDefault = album.defaultLookId;
+  culledAlbumStore.setState(state => {
+    const entry = state.albums[albumId];
+    if (entry) {
+      entry.customLook = null;
+      if (entry.defaultLookId === 'custom') {
+        entry.defaultLookId = 'original';
+      }
+    }
+  });
+  try {
+    await persistAlbum(albumId);
+  } catch (error) {
+    culledAlbumStore.setState(state => {
+      const entry = state.albums[albumId];
+      if (entry) {
+        entry.customLook = previous;
+        entry.defaultLookId = previousDefault;
+      }
+    });
+    throw error;
+  }
+  return previous;
+}
+
+export async function setAlbumAiSelectionLevel(
+  albumId: string,
+  level: AiSelectionLevel,
+): Promise<void> {
+  const next = isAiSelectionLevel(level) ? level : DEFAULT_AI_SELECTION_LEVEL;
+  const previous = getAlbumFromState(albumId)?.aiSelectionLevel;
+  culledAlbumStore.setState(state => {
+    const entry = state.albums[albumId];
+    if (entry) {
+      entry.aiSelectionLevel = next;
+    }
+  });
+  try {
+    await persistAlbum(albumId);
+  } catch (error) {
+    if (previous) {
+      culledAlbumStore.setState(state => {
+        const entry = state.albums[albumId];
+        if (entry) {
+          entry.aiSelectionLevel = previous;
+        }
+      });
+    }
+    throw error;
+  }
+}
+
 export async function markCullingHasUploads(albumId: string): Promise<void> {
   const album = getAlbumFromState(albumId);
   if (!album || album.cullingHasUploads) {
@@ -627,6 +752,7 @@ export function startServerUploadBatch(
     photo.serverUploadStatus = 'pending';
     photo.serverUploadProgress = 0;
     photo.serverUploadError = undefined;
+    photo.serverUploadCause = undefined;
     uploadablePhotoIds.push(photoId);
   }
 
@@ -641,6 +767,39 @@ export function startServerUploadBatch(
     }
     album.uploadBatchPhotoIds = uploadablePhotoIds;
   });
+}
+
+export function retryFailedServerUploads(
+  albumId: string,
+  options: {includeQuota: boolean},
+): string[] {
+  const batchIds = [...(getAlbumFromState(albumId)?.uploadBatchPhotoIds ?? [])];
+  const queueStatus = getAlbumQueueState(albumId).serverUpload.status;
+  if (queueStatus === 'active' || queueStatus === 'finalizing') {
+    return [];
+  }
+  const retried = selectRetryablePhotos(
+    albumId,
+    batchIds,
+    getPhotoById,
+    options,
+  );
+  if (retried.length === 0) {
+    return [];
+  }
+
+  const photoIds = retried.map(item => item.photoId);
+  startServerUploadBatch(albumId, photoIds);
+  // Keep the full batch so a later includeQuota retry still finds quota photos.
+  culledAlbumStore.setState(state => {
+    const album = state.albums[albumId];
+    if (album) {
+      album.uploadBatchPhotoIds = batchIds;
+    }
+  });
+  beginServerUploadQueue(albumId, photoIds.length);
+  captureServerUploadRetried(albumId, retried, options);
+  return photoIds;
 }
 
 export async function checkServerUploadBatchComplete(
@@ -666,7 +825,11 @@ export async function checkServerUploadBatchComplete(
   if (batchPhotos.some(photo => photo.serverUploadStatus === 'uploaded')) {
     await markCullingHasUploads(albumId);
   }
-  setQueueOperationStatus(albumId, 'serverUpload', 'completed');
+  finishServerUploadQueue(albumId, {
+    status: batchCounts.completed > 0 ? 'completed' : 'failed',
+    uploadedCount: batchCounts.completed,
+    failedCount: batchCounts.failed,
+  });
   const {durationMs, properties} = endTimedFlow(serverUploadFlowKey(albumId));
   captureAppEvent(
     batchCounts.completed > 0
@@ -959,6 +1122,7 @@ export function addPhotosToAlbum(
       createCullingPhotoId(),
       baseUploadedAt + index,
       batchId,
+      albumBefore.defaultLookId,
     ),
   );
   const addedPhotoIds = addedPhotos.map(photo => photo.photoId);

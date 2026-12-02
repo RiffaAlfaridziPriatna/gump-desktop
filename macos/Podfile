@@ -12,6 +12,8 @@ ENV['RCT_NEW_ARCH_ENABLED'] = '0'
 
 prepare_react_native_project!
 
+project 'GumpDesktop', 'Debug' => :debug, 'Release' => :release, 'AppStore' => :release
+
 target 'GumpDesktop-macOS' do
   platform :macos, '14.0'
   use_native_modules!
@@ -20,7 +22,7 @@ target 'GumpDesktop-macOS' do
   pod 'onnxruntime-c', '1.30.0'
 
   # Silent auto-update (sandboxed apps need Sparkle 2.x + InstallerLauncher XPC)
-  pod 'Sparkle', '~> 2.6'
+  pod 'Sparkle', '~> 2.6', :configurations => ['Debug', 'Release']
 
   use_react_native!(
     :path => '../node_modules/react-native-macos',

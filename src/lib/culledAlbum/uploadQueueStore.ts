@@ -110,7 +110,43 @@ export function beginLocalImportQueue(
   });
 }
 
-export type FinishLocalImportQueueInput = {
+export function beginServerUploadQueue(
+  albumId: string,
+  batchTotal: number,
+): void {
+  uploadQueueStore.setState(state => {
+    if (!state.queues[albumId]) {
+      state.queues[albumId] = {...defaultAlbumQueueState};
+    }
+    state.queues[albumId].serverUpload = {
+      status: 'active',
+      completionSeen: false,
+      batchTotal,
+      uploadedCount: 0,
+      failedCount: 0,
+    };
+  });
+}
+
+export function finishServerUploadQueue(
+  albumId: string,
+  result: FinishQueueInput,
+): void {
+  uploadQueueStore.setState(state => {
+    if (!state.queues[albumId]) {
+      state.queues[albumId] = {...defaultAlbumQueueState};
+    }
+    state.queues[albumId].serverUpload = {
+      ...state.queues[albumId].serverUpload,
+      status: result.status,
+      completionSeen: false,
+      uploadedCount: result.uploadedCount,
+      failedCount: result.failedCount,
+    };
+  });
+}
+
+export type FinishQueueInput = {
   status: Extract<QueueOperationStatus, 'completed' | 'failed'>;
   uploadedCount: number;
   failedCount: number;
@@ -133,7 +169,7 @@ export function beginAnalysisQueue(albumId: string, batchTotal: number): void {
 
 export function finishLocalImportQueue(
   albumId: string,
-  result: FinishLocalImportQueueInput,
+  result: FinishQueueInput,
 ): void {
   uploadQueueStore.setState(state => {
     const current = state.queues[albumId]?.localImport ?? defaultQueueOperation;

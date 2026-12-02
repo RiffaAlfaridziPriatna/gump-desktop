@@ -31,6 +31,7 @@ import {
   setAutoStartAnalysisAfterImportHandler,
   setFilenameDuplicateNames,
   startServerUploadBatch,
+  retryFailedServerUploads as retryFailedServerUploadsInStore,
   updatePhoto,
 } from '@lib/culledAlbum/store';
 import {partitionFilesByFilename} from '@lib/culledAlbum/filenameDuplicates';
@@ -42,6 +43,7 @@ import {
   hasInFlightUploads,
 } from '@lib/culledAlbum/types';
 import {createServerUploadQueue} from '@lib/culledAlbum/serverUploadQueue';
+import {selectPendingLookBakeIds} from '@lib/culledAlbum/serverUploadRetry';
 import {uploadServerPhoto} from '@lib/culledAlbum/serverUpload';
 import {createUploadQueue} from '@lib/culledAlbum/uploadQueue';
 import {
@@ -49,6 +51,7 @@ import {
   beginUploadLookBake,
   whenUploadLookBakeReady,
 } from '@lib/look/uploadLookBake';
+import {ExportError} from '@lib/export/types';
 import {onUploadNavigationCoopEnd} from '@lib/navigation/uploadAwareNavigation';
 import {
   beginAnalysisQueue,
@@ -406,18 +409,7 @@ export function CulledAlbumProvider({children}: PropsWithChildren) {
     };
   }, []);
 
-  const startSelectedUpload = useCallback((albumId: string, photoIds: string[]) => {
-    const trace = {
-      ...getAlbumTraceContext(albumId),
-      selectedCount: photoIds.length,
-    };
-    beginTimedFlow(serverUploadFlowKey(albumId), {
-      selectedCount: photoIds.length,
-    });
-    addErrorStep('server_upload_started', trace);
-    captureAppEvent('server_upload_started', trace);
-
-    startServerUploadBatch(albumId, photoIds);
+  const kickServerUpload = useCallback((albumId: string, photoIds: string[]) => {
     serverUploadQueueRef.current!.resetActiveUploadCount(albumId);
     setQueueOperationStatus(albumId, 'serverUpload', 'active');
     beginUploadLookBake(albumId, photoIds.length);
@@ -435,6 +427,10 @@ export function CulledAlbumProvider({children}: PropsWithChildren) {
           '[CulledAlbumProvider] Failed to bake looks before upload',
           error,
         );
+        if (error instanceof ExportError && error.reason === 'diskFull') {
+          setQueueOperationStatus(albumId, 'serverUpload', 'idle');
+          return;
+        }
         // Still attempt upload of originals if bake fails entirely.
         setTimeout(() => {
           flushRenderSync();
@@ -443,6 +439,50 @@ export function CulledAlbumProvider({children}: PropsWithChildren) {
         }, 0);
       });
   }, []);
+
+  const startSelectedUpload = useCallback((albumId: string, photoIds: string[]) => {
+    const trace = {
+      ...getAlbumTraceContext(albumId),
+      selectedCount: photoIds.length,
+    };
+    beginTimedFlow(serverUploadFlowKey(albumId), {
+      selectedCount: photoIds.length,
+    });
+    addErrorStep('server_upload_started', trace);
+    captureAppEvent('server_upload_started', trace);
+
+    startServerUploadBatch(albumId, photoIds);
+    kickServerUpload(albumId, photoIds);
+  }, [kickServerUpload]);
+
+  const retryFailedServerUploads = useCallback(
+    (albumId: string, options: {includeQuota: boolean}) => {
+      const photoIds = retryFailedServerUploadsInStore(albumId, options);
+      if (photoIds.length === 0) {
+        return;
+      }
+      beginTimedFlow(serverUploadFlowKey(albumId), {
+        selectedCount: photoIds.length,
+      });
+      kickServerUpload(albumId, photoIds);
+    },
+    [kickServerUpload],
+  );
+
+  const retryUploadLookBake = useCallback(
+    (albumId: string) => {
+      const pendingIds = selectPendingLookBakeIds(
+        albumId,
+        getAlbum(albumId)?.uploadBatchPhotoIds ?? [],
+        getPhotoById,
+      );
+      if (pendingIds.length === 0) {
+        return;
+      }
+      kickServerUpload(albumId, pendingIds);
+    },
+    [kickServerUpload],
+  );
 
   const purgeAlbum = useCallback(async (albumId: string) => {
     syncedAlbumsRef.current.delete(albumId);
@@ -651,6 +691,8 @@ export function CulledAlbumProvider({children}: PropsWithChildren) {
     resumeInFlightWork,
     startAnalysis,
     startSelectedUpload,
+    retryFailedServerUploads,
+    retryUploadLookBake,
     purgeAlbum,
     hideToast,
     clearCompleted,

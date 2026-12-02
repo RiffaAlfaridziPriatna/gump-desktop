@@ -1,4 +1,5 @@
 import {NativeModules, Platform} from 'react-native';
+import {ExportError} from './types';
 import type {
   ExportDirectoryInfo,
   ExportZipEntry,
@@ -29,6 +30,7 @@ type NativeExportModule = {
     byteSize: number;
   }>;
   openInFileManager: (path: string) => Promise<boolean>;
+  getFreeDiskSpace: (path: string) => Promise<{availableBytes: number}>;
 };
 
 const NativeLocalStorage = NativeModules.GumpLocalStorage as
@@ -97,4 +99,16 @@ export async function copyExportFile(
 export async function openInFileManager(path: string): Promise<boolean> {
   assertNativeExportAvailable();
   return NativeLocalStorage!.openInFileManager(path);
+}
+
+export async function getFreeDiskSpace(
+  path: string,
+): Promise<{availableBytes: number}> {
+  assertNativeExportAvailable();
+  const result = await NativeLocalStorage!.getFreeDiskSpace(path);
+  const bytes: unknown = result?.availableBytes;
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+    throw new ExportError('unknown', 'Native free disk space result is invalid');
+  }
+  return {availableBytes: bytes};
 }

@@ -33,8 +33,9 @@ type PhotoDetailImageViewerProps = {
   faces: APIResponse.CullingFace[];
   zoomFaceIndex: number | null;
   lookId?: LookId | null;
-  lookIntensity?: number | null;
   imageSize?: ImageDimensions | null;
+  /** When false, face status badges on the image are hidden. Default true. */
+  showAiMarkers?: boolean;
   onTooltipAnchorChange?: (anchor: KeyFaceTooltipAnchor | null) => void;
   onImageReady?: () => void;
 };
@@ -83,6 +84,7 @@ function FaceStatusOverlay({
         onHoverIn={onHoverIn}
         onHoverOut={onHoverOut}
         size="large"
+        iconSize={20}
       />
       <FaceStatusIconBadge
         meta={focusMeta}
@@ -133,8 +135,8 @@ export function PhotoDetailImageViewer({
   faces,
   zoomFaceIndex,
   lookId,
-  lookIntensity,
   imageSize: imageSizeProp,
+  showAiMarkers = true,
   onTooltipAnchorChange,
   onImageReady,
 }: PhotoDetailImageViewerProps) {
@@ -310,7 +312,12 @@ export function PhotoDetailImageViewer({
     }));
   }, [imageLayout, visibleFaces]);
 
-  const canRenderOverlays = Boolean(uri) && imageDecoded && !loadFailed && imageLayout !== null;
+  const canRenderOverlays =
+    showAiMarkers &&
+    Boolean(uri) &&
+    imageDecoded &&
+    !loadFailed &&
+    imageLayout !== null;
   const showLoadingOverlay = !uri || (!imageDecoded && !loadFailed);
 
   // key forces a remount when the photo changes. Windows Image often keeps
@@ -340,7 +347,6 @@ export function PhotoDetailImageViewer({
             key={photoId}
             uri={uri}
             lookId={lookId}
-            lookIntensity={lookIntensity}
             onLoad={handleImageLoad}
             onError={handleImageError}
             style={[
@@ -441,6 +447,6 @@ const styles = StyleSheet.create({
   faceStatusBadges: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 2,
+    gap: 4,
   },
 });

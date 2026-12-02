@@ -3,13 +3,15 @@ import {
   derivePhotoFlags,
   normalizeCullFilters,
 } from '@lib/culling/cullingUtil';
+import {parseCustomLook} from '@domain/valueObjects/LookFinishing';
+import {isLookId, type CustomLook, type LookId} from '@lib/look/types';
 import {
-  DEFAULT_LOOK_INTENSITY,
-  isLookId,
-  normalizeLookIntensity,
-  type LookId,
-} from '@lib/look/types';
+  DEFAULT_AI_SELECTION_LEVEL,
+  isAiSelectionLevel,
+  type AiSelectionLevel,
+} from '@domain/valueObjects/AiSelection';
 import {APIResponse} from '@services/api';
+import type {UploadFailureCause} from './uploadPreflight';
 import {FileAsset} from '@services/upload/types';
 
 export type NativeDetectedFace = {
@@ -95,6 +97,7 @@ export type CulledAlbumPhoto = {
   serverUploadStatus: CulledAlbumPhotoServerUploadStatus;
   serverUploadProgress: number;
   serverUploadError?: string;
+  serverUploadCause?: UploadFailureCause;
   simulatedMinDurationMs?: number;
   analysisProgress: number;
   analysisStatus: CulledAlbumPhotoAnalysisStatus;
@@ -106,8 +109,6 @@ export type CulledAlbumPhoto = {
   starRating: number | null;
   /** Color look applied in-app; detail viewer bakes lookDetailUri @4096 on demand. */
   lookId: LookId;
-  /** Look strength 0–100. Ignored when lookId is original. */
-  lookIntensity: number;
   aiSelected: boolean;
   maybe: boolean;
   blurred: boolean;
@@ -143,6 +144,12 @@ export type CulledAlbum = {
   analysisBatchCounts?: AnalysisBatchCounts;
   /** Next cohort id to stamp on newly added photos (starts at 1). */
   nextPhotoBatchId: number;
+  /** Look stamped on new photos; unknown or missing reads as original. */
+  defaultLookId: LookId;
+  /** The album's one user preset (.xmp or .cube); missing reads as none. */
+  customLook?: CustomLook | null;
+  /** Applied AI selection level; unknown or missing reads as balanced. */
+  aiSelectionLevel: AiSelectionLevel;
   /**
    * When true, analysis starts automatically after the current local-import
    * batch finishes successfully (used by CulledAlbumDetail "Add Photos").
@@ -205,6 +212,7 @@ export function createCulledAlbumPhoto(
   photoId: string,
   uploadedAt: number = Date.now(),
   batchId: number = 1,
+  lookId: LookId = 'original',
 ): CulledAlbumPhoto {
   return {
     photoId,
@@ -222,8 +230,7 @@ export function createCulledAlbumPhoto(
     faces: [],
     selected: false,
     starRating: null,
-    lookId: 'original',
-    lookIntensity: DEFAULT_LOOK_INTENSITY,
+    lookId,
     aiSelected: false,
     maybe: false,
     blurred: false,
@@ -252,6 +259,8 @@ export function createCulledAlbumFromSelection(
     analysisBatchPhotoIds: [],
     analysisBatchCounts: undefined,
     nextPhotoBatchId: 1,
+    defaultLookId: 'original',
+    aiSelectionLevel: DEFAULT_AI_SELECTION_LEVEL,
     autoStartAnalysisAfterImport: false,
     stabilizeDetailUiDuringImport: false,
     filenameDuplicateNames: [],
@@ -471,9 +480,6 @@ export function normalizePersistedPhoto(
   if (!isLookId(photo.lookId)) {
     photo.lookId = 'original';
   }
-  photo.lookIntensity = normalizeLookIntensity(
-    photo.lookIntensity ?? DEFAULT_LOOK_INTENSITY,
-  );
   if (
     typeof photo.batchId !== 'number' ||
     !Number.isFinite(photo.batchId) ||
@@ -515,6 +521,13 @@ export function normalizePersistedAlbum(album: CulledAlbum): CulledAlbum {
   album.lastCullFilters = album.lastCullFilters
     ? normalizeCullFilters(album.lastCullFilters)
     : undefined;
+  album.defaultLookId = isLookId(album.defaultLookId)
+    ? album.defaultLookId
+    : 'original';
+  album.customLook = parseCustomLook(album.customLook);
+  album.aiSelectionLevel = isAiSelectionLevel(album.aiSelectionLevel)
+    ? album.aiSelectionLevel
+    : DEFAULT_AI_SELECTION_LEVEL;
   album.createdAt ??= new Date(0).toISOString();
   album.totalPhotos ??= album.photos.length;
   album.totalStorage ??= 0;

@@ -1,217 +1,169 @@
-import {formatPhotoCount} from '@application/plan/formatPlanNumbers';
-import {Modal, ProgressBar, TouchableOpacity} from '@components/ui';
+import {Modal, ProgressBar} from '@components/ui';
+import {useCloudStoragePreflight} from '@hooks/useCloudStoragePreflight';
 import {
-  bytesToGigabytes,
-  formatStorageSizeGb,
-} from '@lib/culledAlbum/format';
+  useUploadFailureSummary,
+  type UploadFailureSummary,
+} from '@hooks/useUploadFailureSummary';
+import type {CloudStoragePreflight} from '@lib/culledAlbum/uploadPreflight';
+import {formatGigabytes} from '@lib/export/formatByteSize';
+import {openUpgradePlan} from '@lib/plan/billingLinks';
+import {reportError} from '@lib/observability/reportError';
 import {colors} from '@lib/ui/colors';
-import {fonts, sansBoldStyle} from '@lib/ui/typography';
-import {useState} from 'react';
-import {StyleSheet, Text, View} from 'react-native';
-import IconCheckCircle from '../../assets/images/icon_check_circle.svg';
-import CircleBlue from '../../assets/images/upload/blue_circle.svg';
-import HalfCircle from '../../assets/images/upload/half_circle.svg';
-import CircleLightBlue from '../../assets/images/upload/light_blue_circle.svg';
-import QuarterCircleOrange from '../../assets/images/upload/orange_quarter_circle.svg';
-import QuarterCircleRed from '../../assets/images/upload/red_quarter_circle.svg';
+import {fonts, sansMediumStyle} from '@lib/ui/typography';
+import {useEffect, useRef, useState} from 'react';
+import {AccessibilityInfo, StyleSheet, Text, View} from 'react-native';
+import {UploadCloudStorageView} from './UploadCloudStorageView';
+import {focusDesktopNode} from './focusDesktopNode';
+import {ModalDecorations} from './ModalDecorations';
+import {UploadCompleteView} from './UploadCompleteView';
+import {UploadBakeDiskFull, UploadFailureFlow} from './UploadFailureFlow';
 
 export type UploadSelectedPhase = 'confirm' | 'uploading' | 'complete';
 
 type UploadSelectedModalProps = {
   visible: boolean;
+  albumId: string;
   phase: UploadSelectedPhase;
   photoCount: number;
+  /** Photos of this upload already on the server. */
+  uploadedCount?: number;
   uploadSizeGb: number;
   uploadedBytes?: number;
   totalUploadBytes?: number;
   uploadProgress?: number;
   isApplyingLook?: boolean;
-  exportQualityLabel: string;
+  /** Set when applying looks failed for lack of disk space. */
+  bakeDiskFull?: {requiredBytes?: number};
+  /** Figma visual-review overrides; skips live preflight/failure hooks. */
+  reviewPreflight?: CloudStoragePreflight;
+  reviewFailures?: UploadFailureSummary;
   onClose: () => void;
   onUploadNow: () => Promise<void>;
   onOpenAlbum: () => void;
+  /** Switch the owner's phase to 'uploading' after a retry starts. */
+  onRetryStarted: () => void;
 };
-
-function ModalDecor() {
-  return (
-    <>
-      <HalfCircle style={styles.halfCircleDecor} width={72} />
-      <QuarterCircleOrange
-        style={styles.quarterOrangeDecor}
-        width={98}
-        height={98}
-      />
-      <QuarterCircleRed style={styles.quarterRedDecor} width={80} height={80} />
-      <CircleBlue style={styles.circleBlueDecor} width={32} height={32} />
-      <CircleLightBlue
-        style={styles.circleLightBlueDecor}
-        width={36}
-        height={36}
-      />
-    </>
-  );
-}
-
-function ConfirmPhase({
-  photoCount,
-  uploadSizeGb,
-  exportQualityLabel,
-  starting,
-  onUploadNow,
-}: {
-  photoCount: number;
-  uploadSizeGb: number;
-  exportQualityLabel: string;
-  starting: boolean;
-  onUploadNow: () => void;
-}) {
-  return (
-    <View style={styles.container}>
-      <View style={styles.titleBlock}>
-        <Text style={styles.title}>Upload Selected ({photoCount})</Text>
-        <Text style={styles.subtitle}>
-          These photos will be uploaded to your Gump cloud storage
-        </Text>
-      </View>
-
-      <View style={styles.body}>
-        <View style={styles.breakdown}>
-          <View style={styles.breakdownRow}>
-            <Text style={styles.breakdownLabel}>Upload size</Text>
-            <Text style={styles.breakdownValue}>
-              {formatStorageSizeGb(uploadSizeGb)}
-            </Text>
-          </View>
-        </View>
-
-        <Text style={styles.exportHint}>
-          Exports as{' '}
-          <Text style={styles.exportHintEmphasis}>{exportQualityLabel}</Text>
-        </Text>
-      </View>
-
-      <View style={styles.actions}>
-        <TouchableOpacity
-          style={[
-            styles.primaryButton,
-            starting && styles.primaryButtonDisabled,
-          ]}
-          onPress={onUploadNow}
-          disabled={starting}
-          activeOpacity={0.8}>
-          <Text style={styles.primaryButtonText}>
-            {starting ? 'Starting...' : 'Upload Now'}
-          </Text>
-        </TouchableOpacity>
-      </View>
-    </View>
-  );
-}
 
 function UploadingPhase({
   photoCount,
+  uploadedCount,
   uploadProgress,
   uploadedBytes,
   totalUploadBytes,
   isApplyingLook,
 }: {
   photoCount: number;
+  uploadedCount: number;
   uploadProgress: number;
   uploadedBytes: number;
   totalUploadBytes: number;
   isApplyingLook: boolean;
 }) {
   const percent = Math.round(Math.min(1, Math.max(0, uploadProgress)) * 100);
-  const uploadedGb = bytesToGigabytes(uploadedBytes);
-  const totalGb = bytesToGigabytes(totalUploadBytes);
+  const title = isApplyingLook
+    ? 'Applying look...'
+    : `Uploading ${photoCount} photo${photoCount === 1 ? '' : 's'}`;
+  const subtitle = isApplyingLook
+    ? 'Baking looks onto your selected photos before upload.\nPlease keep this window open.'
+    : 'Please keep this window open';
+  useEffect(() => {
+    AccessibilityInfo.announceForAccessibility(`${title}. ${subtitle}`);
+  }, [title, subtitle]);
+  const progressRef = useRef<View | null>(null);
+  useEffect(() => {
+    focusDesktopNode(progressRef.current);
+  }, []);
+  const sizes = `${formatGigabytes(uploadedBytes)} of ${formatGigabytes(
+    totalUploadBytes,
+  )}`;
 
   return (
     <View style={styles.uploadingContainer}>
       <View style={styles.titleBlock}>
-        <Text style={styles.title}>
-          {isApplyingLook
-            ? 'Applying look...'
-            : `Uploading ${photoCount} Photo${photoCount === 1 ? '' : 's'}`}
+        <Text accessibilityRole="header" style={styles.title}>
+          {title}
         </Text>
-        <Text style={styles.subtitle}>
-          {isApplyingLook
-            ? 'Baking looks onto your selected photos before upload.\nPlease keep this window open.'
-            : 'Please keep this window open'}
-        </Text>
+        <Text style={styles.subtitle}>{subtitle}</Text>
       </View>
 
       <View style={styles.uploadProgressBlock}>
-        <ProgressBar
-          progress={uploadProgress}
-          height={9}
-          trackColor={colors.progressTrack}
-          fillColor={colors.accent}
-          style={styles.uploadProgressBar}
-        />
+        <View
+          ref={progressRef}
+          accessible
+          accessibilityRole="progressbar"
+          accessibilityLabel="Upload progress"
+          accessibilityValue={{
+            min: 0,
+            max: 100,
+            now: percent,
+            text: `${percent}%, ${sizes}`,
+          }}
+          enableFocusRing={false}>
+          <ProgressBar
+            progress={uploadProgress}
+            height={9}
+            trackColor={colors.progressTrack}
+            fillColor={colors.accent}
+            style={styles.uploadProgressBar}
+          />
+        </View>
         <Text style={styles.uploadProgressMeta}>
-          <Text style={styles.uploadProgressMetaValue}>{percent}%</Text> ·{' '}
-          {formatStorageSizeGb(uploadedGb)} of {formatStorageSizeGb(totalGb)}
+          {`${uploadedCount} of ${photoCount} photo${
+            photoCount === 1 ? '' : 's'
+          } · ${sizes}`}
         </Text>
       </View>
     </View>
   );
 }
 
-function CompletePhase({
-  photoCount,
-  onOpenAlbum,
-}: {
-  photoCount: number;
-  onOpenAlbum: () => void;
-}) {
-  return (
-    <View style={styles.container}>
-      <View style={styles.completeHeader}>
-        <IconCheckCircle width={48} height={48} color={colors.iconGreen} />
-        <View style={styles.titleBlock}>
-          <Text style={styles.title}>Upload Complete</Text>
-          <Text style={styles.subtitle}>
-            {formatPhotoCount(photoCount)} photo
-            {photoCount === 1 ? '' : 's'} uploaded
-          </Text>
-        </View>
-      </View>
-
-      <TouchableOpacity
-        style={styles.primaryButton}
-        onPress={onOpenAlbum}
-        activeOpacity={0.8}>
-        <Text style={styles.primaryButtonText}>Open Album</Text>
-      </TouchableOpacity>
-    </View>
-  );
-}
-
-function modalHeightForPhase(phase: UploadSelectedPhase): number {
+function modalHeightForPhase(
+  phase: UploadSelectedPhase,
+  isExceeded: boolean,
+): number {
   if (phase === 'uploading') {
-    return 360;
+    return 456;
   }
-  if (phase === 'complete') {
-    return 400;
-  }
-  return 440;
+  return isExceeded ? 511 : 456;
 }
 
 export function UploadSelectedModal({
   visible,
+  albumId,
   phase,
   photoCount,
+  uploadedCount = 0,
   uploadSizeGb,
   uploadedBytes = 0,
   totalUploadBytes = 0,
   uploadProgress = 0,
   isApplyingLook = false,
-  exportQualityLabel,
+  bakeDiskFull,
+  reviewPreflight,
+  reviewFailures,
   onClose,
   onUploadNow,
   onOpenAlbum,
+  onRetryStarted,
 }: UploadSelectedModalProps) {
   const [starting, setStarting] = useState(false);
+  const liveFailures = useUploadFailureSummary(albumId);
+  const failures = reviewFailures ?? liveFailures;
+  const hasFailures =
+    failures.retryable + failures.quota + failures.final > 0;
+  const {preflight: livePreflight, retry} = useCloudStoragePreflight(
+    visible && phase !== 'uploading' && reviewPreflight == null,
+    phase === 'complete' ? failures.retryBytes : uploadSizeGb * 1024 ** 3,
+  );
+  const preflight = reviewPreflight ?? livePreflight;
+
+  async function handleViewCloudPlans() {
+    try {
+      await openUpgradePlan();
+    } catch (error) {
+      reportError(error, {source: 'upload_modal', operation: 'openUpgradePlan'});
+    }
+  }
 
   async function handleUploadNow() {
     if (starting) {
@@ -231,30 +183,62 @@ export function UploadSelectedModal({
     <Modal
       visible={visible}
       onClose={onClose}
-      width={740}
-      height={modalHeightForPhase(phase)}
+      width={720}
+      height={modalHeightForPhase(
+        phase,
+        preflight.status === 'exceeded' &&
+          (phase === 'confirm' || failures.quota > 0),
+      )}
       contentStyle={styles.modalContent}>
-      <ModalDecor />
+      <ModalDecorations />
       {phase === 'confirm' && (
-        <ConfirmPhase
+        <UploadCloudStorageView
+          preflight={preflight}
           photoCount={photoCount}
-          uploadSizeGb={uploadSizeGb}
-          exportQualityLabel={exportQualityLabel}
           starting={starting}
           onUploadNow={handleUploadNow}
+          onRetry={retry}
+          onCancel={onClose}
+          onViewCloudPlans={handleViewCloudPlans}
+          onChooseFewer={onClose}
         />
       )}
-      {phase === 'uploading' && (
+      {phase === 'uploading' && bakeDiskFull && (
+        <UploadBakeDiskFull
+          albumId={albumId}
+          requiredBytes={bakeDiskFull.requiredBytes ?? 0}
+          onCancel={onClose}
+          onRetryStarted={onRetryStarted}
+        />
+      )}
+      {phase === 'uploading' && !bakeDiskFull && (
         <UploadingPhase
           photoCount={photoCount}
+          uploadedCount={uploadedCount}
           uploadProgress={uploadProgress}
           uploadedBytes={uploadedBytes}
           totalUploadBytes={totalUploadBytes}
           isApplyingLook={isApplyingLook}
         />
       )}
-      {phase === 'complete' && (
-        <CompletePhase photoCount={photoCount} onOpenAlbum={onOpenAlbum} />
+      {phase === 'complete' && hasFailures && (
+        <UploadFailureFlow
+          albumId={albumId}
+          summary={failures}
+          preflight={preflight}
+          onRetryPreflight={retry}
+          onBackToAlbum={onOpenAlbum}
+          onClose={onClose}
+          onViewCloudPlans={handleViewCloudPlans}
+          onRetryStarted={onRetryStarted}
+        />
+      )}
+      {phase === 'complete' && !hasFailures && (
+        <UploadCompleteView
+          photoCount={photoCount}
+          preflight={preflight}
+          onBackToAlbum={onOpenAlbum}
+        />
       )}
     </Modal>
   );
@@ -266,16 +250,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  container: {
-    width: 480,
-    maxWidth: '100%',
-    gap: 24,
-    alignItems: 'center',
-  },
   uploadingContainer: {
     width: 480,
     maxWidth: '100%',
-    gap: 32,
+    gap: 24,
     alignItems: 'center',
   },
   titleBlock: {
@@ -292,68 +270,9 @@ const styles = StyleSheet.create({
   subtitle: {
     fontFamily: fonts.sans,
     fontSize: 14,
-    lineHeight: 16 * 1.4,
+    lineHeight: 14 * 1.44,
     color: colors.textMuted,
     textAlign: 'center',
-  },
-  body: {
-    width: '100%',
-    gap: 16,
-  },
-  breakdown: {
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-    borderRadius: 8,
-    padding: 24,
-    gap: 12,
-  },
-  breakdownRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  breakdownLabel: {
-    fontFamily: fonts.sans,
-    fontSize: 14,
-    color: colors.textMuted,
-  },
-  breakdownValue: {
-    fontFamily: fonts.sans,
-    fontSize: 14,
-    color: colors.textDark,
-    fontWeight: 600,
-  },
-  exportHint: {
-    fontFamily: fonts.sans,
-    fontSize: 14,
-    color: colors.textMuted,
-    textAlign: 'center',
-  },
-  exportHintEmphasis: {
-    ...sansBoldStyle,
-    color: colors.textDark,
-  },
-  actions: {
-    width: '100%',
-    gap: 12,
-    alignItems: 'center',
-  },
-  primaryButton: {
-    backgroundColor: colors.accent,
-    borderRadius: 9999,
-    paddingHorizontal: 32,
-    alignItems: 'center',
-    justifyContent: 'center',
-    height: 48,
-    width: '100%',
-  },
-  primaryButtonDisabled: {
-    opacity: 0.6,
-  },
-  primaryButtonText: {
-    ...sansBoldStyle,
-    fontSize: 16,
-    color: colors.white,
   },
   uploadProgressBlock: {
     width: '100%',
@@ -363,42 +282,9 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   uploadProgressMeta: {
-    fontFamily: fonts.sans,
+    ...sansMediumStyle,
     fontSize: 14,
     color: colors.textMuted,
     textAlign: 'center',
-  },
-  uploadProgressMetaValue: {
-    ...sansBoldStyle,
-    color: colors.textDark,
-  },
-  completeHeader: {
-    alignItems: 'center',
-    gap: 16,
-  },
-  halfCircleDecor: {
-    position: 'absolute',
-    top: -20,
-    left: -28,
-  },
-  quarterOrangeDecor: {
-    position: 'absolute',
-    top: -24,
-    right: -20,
-  },
-  quarterRedDecor: {
-    position: 'absolute',
-    bottom: -18,
-    right: -10,
-  },
-  circleBlueDecor: {
-    position: 'absolute',
-    bottom: 48,
-    left: 18,
-  },
-  circleLightBlueDecor: {
-    position: 'absolute',
-    top: 72,
-    right: 28,
   },
 });

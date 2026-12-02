@@ -27,12 +27,7 @@ import {
   updatePhoto,
 } from '@lib/culledAlbum/store';
 import { CulledAlbumPhoto, isCulledPhotoDisabled, NativeDetectedFace, toCullingPhoto, type CullingDuplicateGroup } from '@lib/culledAlbum/types';
-import {
-  DEFAULT_LOOK_INTENSITY,
-  isLookId,
-  normalizeLookIntensity,
-  type LookId,
-} from '@lib/look/types';
+import {isLookId, type LookId} from '@lib/look/types';
 import { readImageCaptureTime } from '@lib/media/imageCaptureTime';
 import { computeImagePerceptualHash } from '@lib/media/perceptualHash';
 import {
@@ -41,10 +36,17 @@ import {
   detectFacesForCulling,
   hasNativeDetectFacesForCulling,
 } from '@lib/storage/localStorage';
+import {
+  DEFAULT_AI_SELECTION_LEVEL,
+  isRecommendedAtLevel,
+  type AiSelectionLevel,
+} from '@domain/valueObjects/AiSelection';
 import { APIResponse } from '@services/api';
 import { FileAsset } from '@services/upload/types';
 import { Platform } from 'react-native';
 import { currentAnalysisEngineVersion } from './analysisEngine';
+import { applyAiSelectionLevel } from './applyAiSelectionLevel';
+import { applyAlbumLook, type ApplyAlbumLookScope } from './applyAlbumLook';
 import {
   backfillMissingAnalyzedPhotoAssets,
   clearScheduledAnalyzedPhotoAssets,
@@ -603,6 +605,10 @@ function applyNativeDuplicateGroups(
   }
 }
 
+function albumAiSelectionLevel(albumId: string): AiSelectionLevel {
+  return getAlbum(albumId)?.aiSelectionLevel ?? DEFAULT_AI_SELECTION_LEVEL;
+}
+
 function ingestNativeAnalyzedPhoto(
   albumId: string,
   photoId: string,
@@ -622,6 +628,7 @@ function ingestNativeAnalyzedPhoto(
   const flags = derivePhotoFlags(faces);
   const isFirstAnalysis = existing.faces.length === 0;
   const initialStarRating = existing.starRating ?? deriveStarRating(faces);
+  const aiLevel = albumAiSelectionLevel(albumId);
   const fromStatus =
     existing.analysisStatus === 'analyzing' ? 'analyzing' : 'pending';
 
@@ -635,7 +642,7 @@ function ingestNativeAnalyzedPhoto(
         photo.capturedAt = capturedAt;
       }
       photo.analysisEngineVersion = currentAnalysisEngineVersion();
-      photo.aiSelected = flags.aiSelected;
+      photo.aiSelected = isRecommendedAtLevel(initialStarRating, aiLevel);
       photo.maybe = flags.maybe;
       photo.blurred = flags.blurred;
       photo.closedEyes = flags.closedEyes;
@@ -811,6 +818,7 @@ export const cullingEngine = {
     const isFirstAnalysis = existing.faces.length === 0;
     const initialStarRating =
       existing.starRating ?? deriveStarRating(faces);
+    const aiLevel = albumAiSelectionLevel(albumId);
 
     updatePhoto(albumId, photoId, photo => {
       photo.faces = faces;
@@ -819,7 +827,7 @@ export const cullingEngine = {
         photo.capturedAt = capturedAt;
       }
       photo.analysisEngineVersion = currentAnalysisEngineVersion();
-      photo.aiSelected = flags.aiSelected;
+      photo.aiSelected = isRecommendedAtLevel(initialStarRating, aiLevel);
       photo.maybe = flags.maybe;
       photo.blurred = flags.blurred;
       photo.closedEyes = flags.closedEyes;
@@ -938,15 +946,13 @@ export const cullingEngine = {
   async updateLook(
     albumId: string,
     photoIds: string[],
-    data: {lookId: LookId; lookIntensity?: number},
+    data: {lookId: LookId},
+    options: {persist?: boolean} = {},
   ): Promise<void> {
     await ensureAlbumLoaded(albumId);
     if (!isLookId(data.lookId)) {
       throw new Error('Invalid look id');
     }
-    const lookIntensity = normalizeLookIntensity(
-      data.lookIntensity ?? DEFAULT_LOOK_INTENSITY,
-    );
     const uniquePhotoIds = Array.from(new Set(photoIds));
     const syncedPhotoIds: string[] = [];
     for (const photoId of uniquePhotoIds) {
@@ -956,7 +962,6 @@ export const cullingEngine = {
       }
       updatePhoto(albumId, photoId, photo => {
         photo.lookId = data.lookId;
-        photo.lookIntensity = lookIntensity;
         // Invalidate look-baked detail so UI holds gray until rebuilt.
         if (photo.file.lookDetailUri || photo.file.lookDetailKey) {
           const {lookDetailUri: _u, lookDetailKey: _k, ...rest} = photo.file;
@@ -969,8 +974,73 @@ export const cullingEngine = {
     if (syncedPhotoIds.length > 0) {
       syncPhotosFromStore(albumId, syncedPhotoIds);
     }
-    await persistAlbum(albumId);
+    if (options.persist !== false) {
+      await persistAlbum(albumId);
+    }
     flushRenderSync();
+  },
+
+  applyAlbumLook(
+    albumId: string,
+    lookId: LookId,
+    scope: ApplyAlbumLookScope,
+  ): Promise<number> {
+    return applyAlbumLook(
+      albumId,
+      lookId,
+      scope,
+      photoIds =>
+        cullingEngine.updateLook(albumId, photoIds, {lookId}, {persist: false}),
+      () => persistAlbum(albumId),
+    );
+  },
+
+  /**
+   * Re-flags AI Recommended from star rating at `level`; only `aiSelected`
+   * is written. Stored album stats are recomputed so filter counts match.
+   * Updates are coalesced like updateLook (one store flush, one UI bump).
+   */
+  applyAiSelectionLevel(
+    albumId: string,
+    level: AiSelectionLevel,
+  ): Promise<number> {
+    return applyAiSelectionLevel(
+      albumId,
+      level,
+      async (photoIds, chunkLevel) => {
+        const syncedPhotoIds: string[] = [];
+        for (const photoId of photoIds) {
+          const applied = updatePhoto(albumId, photoId, photo => {
+            photo.aiSelected = isRecommendedAtLevel(
+              photo.starRating,
+              chunkLevel,
+            );
+          });
+          if (applied) {
+            syncedPhotoIds.push(photoId);
+          }
+        }
+        flushAllPendingPhotoUpdates();
+        if (syncedPhotoIds.length > 0) {
+          syncPhotosFromStore(albumId, syncedPhotoIds);
+        }
+        flushRenderSync();
+      },
+      () => {
+        const aiSelected = computeStats(
+          getPhotosForAlbum(albumId)
+            .filter(photo => photo.analysisStatus === 'analyzed')
+            .map(toCullingPhoto),
+        ).aiSelected;
+        culledAlbumStore.setState(state => {
+          const entry = state.albums[albumId];
+          if (entry?.cullingStats) {
+            entry.cullingStats = {...entry.cullingStats, aiSelected};
+          }
+        });
+      },
+      () => persistAlbum(albumId),
+    );
   },
 
   async deletePhoto(albumId: string, photoId: string): Promise<void> {
@@ -1086,6 +1156,11 @@ export const cullingEngine = {
       regenerateFaceCrops: false,
     });
     flushAllPendingPhotoUpdates();
+    // Old photos may still hold analysis-time flags; align the whole album once.
+    await cullingEngine.applyAiSelectionLevel(
+      albumId,
+      albumAiSelectionLevel(albumId),
+    );
     flushRenderSync();
     flushUpdateCullingSummary(albumId);
     await persistAlbum(albumId);

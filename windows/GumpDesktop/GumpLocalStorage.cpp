@@ -14,10 +14,13 @@
 #include "../../cpp/analysis/SharedJpegDecode.h"
 
 #include <ShlObj.h>
+#include <appmodel.h>
 #include <combaseapi.h>
 #include <MemoryBuffer.h>
 #include <Shellapi.h>
 #include <shobjidl.h>
+#include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -155,12 +158,16 @@ std::filesystem::path PathFromUri(std::string_view uri) {
   return path;
 }
 
-std::filesystem::path CullingAlbumDirectory(std::string_view albumId) {
+std::filesystem::path CullingAlbumsRootDirectory() {
   PWSTR localAppData = nullptr;
   SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData);
   std::filesystem::path base(localAppData);
   CoTaskMemFree(localAppData);
-  return base / "Gump" / "culling-albums" / std::filesystem::path(ToWide(albumId));
+  return base / "Gump" / "culling-albums";
+}
+
+std::filesystem::path CullingAlbumDirectory(std::string_view albumId) {
+  return CullingAlbumsRootDirectory() / std::filesystem::path(ToWide(albumId));
 }
 
 std::filesystem::path ThumbnailDirectory(std::string_view albumId) {
@@ -221,11 +228,13 @@ bool WriteBytesToPath(const std::filesystem::path &path, const std::vector<uint8
       static_cast<DWORD>(bytes.size()),
       &written,
       nullptr);
+  const DWORD writeError = writeOk ? ERROR_SUCCESS : GetLastError();
   FlushFileBuffers(file);
   CloseHandle(file);
 
   if (!writeOk || written != bytes.size()) {
     DeleteFileW(tempPath.c_str());
+    SetLastError(writeError);
     return false;
   }
 
@@ -238,7 +247,9 @@ bool WriteBytesToPath(const std::filesystem::path &path, const std::vector<uint8
     return true;
   }
 
+  const DWORD copyError = GetLastError();
   DeleteFileW(tempPath.c_str());
+  SetLastError(copyError);
   return false;
 }
 
@@ -1234,12 +1245,63 @@ winrtRN::JSValueObject AnalyzePhotoPayload(const std::filesystem::path &path) {
   };
 }
 
+// Typed export failure; message and user info never carry file paths.
+class ExportFailure : public std::runtime_error {
+public:
+  ExportFailure(std::string code, const char *message, int missingCount = 0)
+      : std::runtime_error(message), m_code(std::move(code)), m_missingCount(missingCount) {}
+  const std::string &Code() const { return m_code; }
+  int MissingCount() const { return m_missingCount; }
+
+private:
+  std::string m_code;
+  int m_missingCount;
+};
+
+// Returns nullptr when the codes are not a disk-full or not-writable failure.
+const char *ExportCodeForErrors(DWORD win32Error, int posixError) {
+  if (win32Error == ERROR_DISK_FULL || win32Error == ERROR_HANDLE_DISK_FULL ||
+      posixError == ENOSPC) {
+    return "E_DISK_FULL";
+  }
+  if (win32Error == ERROR_ACCESS_DENIED || win32Error == ERROR_WRITE_PROTECT ||
+      posixError == EACCES || posixError == EPERM || posixError == EROFS) {
+    return "E_NOT_WRITABLE";
+  }
+  return nullptr;
+}
+
+const char *ExportCodeForErrorCode(const std::error_code &error) {
+  if (error.category() == std::system_category()) {
+    return ExportCodeForErrors(static_cast<DWORD>(error.value()), error.default_error_condition().value());
+  }
+  return ExportCodeForErrors(0, error.value());
+}
+
+[[noreturn]] void ThrowExportFailure(const char *code) {
+  const std::string value(code);
+  if (value == "E_DISK_FULL") {
+    throw ExportFailure(value, "Not enough disk space");
+  }
+  throw ExportFailure(value, "Destination is not writable");
+}
+
 template <typename Work>
 void RunAsync(Work &&work, ReactPromiseJS &&promise) {
   std::thread([work = std::forward<Work>(work), promise = std::move(promise)]() mutable {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     try {
       promise.Resolve(work());
+    } catch (const ExportFailure &failure) {
+      winrtRN::ReactError reactError{failure.Code(), failure.what()};
+      if (failure.MissingCount() > 0) {
+        reactError.UserInfo["missingCount"] = winrtRN::JSValue(static_cast<int64_t>(failure.MissingCount()));
+      }
+      promise.Reject(std::move(reactError));
+    } catch (const std::filesystem::filesystem_error &error) {
+      // what() embeds the full path; send a fixed message with the numeric code only.
+      promise.Reject(winrtRN::ReactError{
+          "Error", "File operation failed (error " + std::to_string(error.code().value()) + ")"});
     } catch (const winrt::hresult_error &error) {
       promise.Reject(winrtRN::ReactError{"Error", ToUtf8(error.message())});
     } catch (const std::exception &error) {
@@ -1734,6 +1796,9 @@ void EnsureDirectory(const std::filesystem::path &path) {
     return;
   }
   if (!std::filesystem::create_directories(path, error) && error) {
+    if (const char *code = ExportCodeForErrorCode(error)) {
+      ThrowExportFailure(code);
+    }
     throw std::runtime_error("Unable to create export directory");
   }
 }
@@ -1851,6 +1916,7 @@ void GumpLocalStorage::CreateZipFromEntries(
 
         std::vector<ZipStore::Entry> zipEntries;
         zipEntries.reserve(entries.size());
+        int missingCount = 0;
         for (const auto &rawEntry : entries) {
           if (rawEntry.Type() != winrtRN::JSValueType::Object) {
             throw std::runtime_error("Invalid zip entry");
@@ -1863,15 +1929,38 @@ void GumpLocalStorage::CreateZipFromEntries(
           }
           const auto sourcePath = PathFromUri(uri);
           if (sourcePath.empty() || !std::filesystem::exists(sourcePath)) {
-            throw std::runtime_error("Zip source file not found");
+            missingCount += 1;
+            continue;
           }
           zipEntries.push_back(ZipStore::Entry{sourcePath, name});
+        }
+        if (missingCount > 0) {
+          throw ExportFailure("E_SOURCE_MISSING", "Source file is missing", missingCount);
         }
 
         std::error_code removeError;
         std::filesystem::remove(destination, removeError);
 
-        const auto result = ZipStore::CreateZip(destination, zipEntries);
+        ZipStore::Result result{};
+        try {
+          result = ZipStore::CreateZip(destination, zipEntries);
+        } catch (const ZipStore::Error &ex) {
+          std::error_code cleanupError;
+          std::filesystem::remove(destination, cleanupError);
+          // A source read failure is not a destination write failure.
+          if (const char *code = ex.isSourceFailure()
+                  ? nullptr
+                  : ExportCodeForErrors(static_cast<DWORD>(ex.win32Code()), ex.code())) {
+            ThrowExportFailure(code);
+          }
+          throw std::runtime_error(
+              "Unable to create zip file (error " + std::to_string(ex.win32Code()) + ", errno " +
+              std::to_string(ex.code()) + ")");
+        } catch (const std::exception &) {
+          std::error_code cleanupError;
+          std::filesystem::remove(destination, cleanupError);
+          throw std::runtime_error("Unable to create zip file");
+        }
         return winrtRN::JSValue(winrtRN::JSValueObject{
             {"path", ToUtf8(destination.wstring())},
             {"uri", "file://" + ToUtf8(destination.wstring())},
@@ -1943,6 +2032,54 @@ void GumpLocalStorage::EnsureExportStagingDirectory(ReactPromiseJS &&promise) no
       std::move(promise));
 }
 
+void GumpLocalStorage::GetFreeDiskSpace(std::string path, ReactPromiseJS &&promise) noexcept {
+  RunAsync(
+      [path = std::move(path)]() {
+        if (path.empty() || path.find('\0') != std::string::npos) {
+          throw std::runtime_error("An absolute path is required");
+        }
+
+        auto probe = std::filesystem::path(ToWide(path));
+        if (!probe.is_absolute()) {
+          throw std::runtime_error("An absolute path is required");
+        }
+        // UNC and device-namespace roots (double separator) are rejected before any disk access.
+        // Local extended-length roots (the "\\?\C:" form) are rejected too: not detected safely.
+        const std::wstring rootName = probe.root_name().native();
+        const auto isSeparator = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+        if (rootName.size() >= 2 && isSeparator(rootName[0]) && isSeparator(rootName[1])) {
+          throw std::runtime_error("Network paths are not supported");
+        }
+
+        std::error_code ec;
+        while (!std::filesystem::exists(probe, ec)) {
+          if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory) {
+            throw std::runtime_error("Unable to inspect path for free disk space");
+          }
+          const auto parent = probe.parent_path();
+          if (parent.empty() || parent == probe) {
+            throw std::runtime_error("No existing parent directory for path");
+          }
+          probe = parent;
+        }
+
+        std::error_code statusEc;
+        if (std::filesystem::is_regular_file(probe, statusEc)) {
+          probe = probe.parent_path();
+        }
+
+        ULARGE_INTEGER available{};
+        if (!GetDiskFreeSpaceExW(probe.c_str(), &available, nullptr, nullptr)) {
+          throw std::runtime_error(
+              "Unable to read free disk space (error " + std::to_string(GetLastError()) + ")");
+        }
+        return winrtRN::JSValue(winrtRN::JSValueObject{
+            {"availableBytes", static_cast<int64_t>(available.QuadPart)},
+        });
+      },
+      std::move(promise));
+}
+
 void GumpLocalStorage::CopyFile(
     std::string sourcePath,
     std::string destinationPath,
@@ -1956,7 +2093,7 @@ void GumpLocalStorage::CopyFile(
         const auto source = std::filesystem::path(ToWide(sourcePath));
         const auto destination = std::filesystem::path(ToWide(destinationPath));
         if (!std::filesystem::exists(source)) {
-          throw std::runtime_error("Source file not found");
+          throw ExportFailure("E_SOURCE_MISSING", "Source file is missing", 1);
         }
 
         EnsureDirectory(destination.parent_path());
@@ -1969,7 +2106,13 @@ void GumpLocalStorage::CopyFile(
             std::filesystem::copy_options::overwrite_existing,
             copyError);
         if (copyError) {
-          throw std::runtime_error("Unable to copy export file");
+          std::error_code cleanupError;
+          std::filesystem::remove(destination, cleanupError);
+          if (const char *code = ExportCodeForErrorCode(copyError)) {
+            ThrowExportFailure(code);
+          }
+          throw std::runtime_error(
+              "Unable to copy export file (error " + std::to_string(copyError.value()) + ")");
         }
 
         const auto byteSize = static_cast<double>(std::filesystem::file_size(destination));
@@ -2098,8 +2241,62 @@ uint32_t GrainHash(uint32_t x, uint32_t y) {
   return n ^ (n >> 16);
 }
 
+// Slider units (Lightroom) plus GUMP fields; values arrive from JS already clamped by
+// ParseLookFinishing. vignetteFeather is 0..100.
+struct LookFinishingParams {
+  float texture = 0, clarity = 0, dehaze = 0;
+  float vignetteAmount = 0, vignetteMidpoint = 50, vignetteFeather = 50;
+  float grainAmount = 0, grainSize = 25, grainRoughness = 50;
+  float warmNudge = 0, settleNudge = 0;
+  bool vignetteFrameEllipse = false;
+};
+
+float LookFinishingField(
+    const winrtRN::JSValueObject &object,
+    const char *key,
+    float lo,
+    float hi,
+    float fallback) {
+  const auto it = object.find(key);
+  if (it == object.end()) {
+    return fallback;
+  }
+  const auto type = it->second.Type();
+  if (type != winrtRN::JSValueType::Double && type != winrtRN::JSValueType::Int64) {
+    return fallback;
+  }
+  const double value = it->second.AsDouble();
+  if (!std::isfinite(value)) {
+    return fallback;
+  }
+  return std::clamp(static_cast<float>(value), lo, hi);
+}
+
+std::optional<LookFinishingParams> ParseLookFinishing(const winrtRN::JSValue &value) {
+  if (value.Type() != winrtRN::JSValueType::Object) {
+    return std::nullopt;
+  }
+  const auto &object = value.AsObject();
+  LookFinishingParams p;
+  p.texture = LookFinishingField(object, "texture", -100, 100, 0);
+  p.clarity = LookFinishingField(object, "clarity", -100, 100, 0);
+  p.dehaze = LookFinishingField(object, "dehaze", -100, 100, 0);
+  p.vignetteAmount = LookFinishingField(object, "vignetteAmount", -100, 100, 0);
+  p.vignetteMidpoint = LookFinishingField(object, "vignetteMidpoint", 0, 100, 50);
+  p.vignetteFeather = LookFinishingField(object, "vignetteFeather", 0, 100, 50);
+  p.grainAmount = LookFinishingField(object, "grainAmount", 0, 100, 0);
+  p.grainSize = LookFinishingField(object, "grainSize", 0, 100, 25);
+  p.grainRoughness = LookFinishingField(object, "grainRoughness", 0, 100, 50);
+  p.warmNudge = LookFinishingField(object, "warmNudge", 0, 1, 0);
+  p.settleNudge = LookFinishingField(object, "settleNudge", 0, 1, 0);
+  const auto ellipse = object.find("vignetteFrameEllipse");
+  p.vignetteFrameEllipse = ellipse != object.end() &&
+      ellipse->second.Type() == winrtRN::JSValueType::Boolean && ellipse->second.AsBoolean();
+  return p;
+}
+
 void ApplyLookFinishingBgra(
-    const std::string &lookId,
+    const LookFinishingParams &finishing,
     uint8_t *destData,
     int width,
     int height,
@@ -2110,43 +2307,19 @@ void ApplyLookFinishingBgra(
     return;
   }
 
-  float texture = 0, clarity = 0, dehaze = 0;
-  float vigAmount = 0, vigMidpoint = 50, vigFeather = 0.75f;
-  float grainAmount = 0, grainSize = 25, grainRough = 45;
-  float warmNudge = 0, settleNudge = 0;
-  float darken = 0, blueCrush = 0;
-  bool vigFrameEllipse = false;
-  if (lookId == "warmRomantic") {
-    texture = -5;
-    clarity = -8;
-    dehaze = -3;
-    vigAmount = -8;
-    vigMidpoint = 45;
-    grainAmount = 10;
-    grainSize = 25;
-    grainRough = 45;
-    warmNudge = 0.045f;
-    settleNudge = 0.035f;
-  } else if (lookId == "cleanNatural") {
-    texture = -5;
-    clarity = -5;
-  } else if (lookId == "filmMood") {
-    // Cube = curve70 + warm + pull20. Frame ellipse vignette matches FM_latest_03b.
-    texture = -3;
-    clarity = 0;
-    dehaze = 0;
-    vigAmount = -30;
-    vigMidpoint = 40;
-    vigFeather = 0.75f;
-    vigFrameEllipse = true;
-    grainAmount = 0;
-    warmNudge = 0.0f;
-    settleNudge = 0.0f;
-    blueCrush = 0.0f;
-    darken = 0.0f;
-  } else {
-    return;
-  }
+  const float texture = finishing.texture;
+  const float clarity = finishing.clarity;
+  const float dehaze = finishing.dehaze;
+  const float vigAmount = finishing.vignetteAmount;
+  const float vigMidpoint = finishing.vignetteMidpoint;
+  const float vigFeather = finishing.vignetteFeather / 100.0f;
+  const float grainAmount = finishing.grainAmount;
+  const float grainSize = finishing.grainSize;
+  const float grainRough = finishing.grainRoughness;
+  const float warmNudge = finishing.warmNudge;
+  const float settleNudge = finishing.settleNudge;
+  const float darken = 0, blueCrush = 0;
+  const bool vigFrameEllipse = finishing.vignetteFrameEllipse;
 
   std::vector<uint8_t> bgra(static_cast<size_t>(height) * static_cast<size_t>(stride));
   for (int y = 0; y < height; ++y) {
@@ -2332,7 +2505,16 @@ std::optional<std::filesystem::path> ResolveLookCubePath(const std::string &look
 
 std::optional<LookCubeLut> LoadCubeLut(const std::filesystem::path &path);
 
+// Mirrors macOS kGumpMaxCubeFileBytes: 65^3 rows fit well under this.
+constexpr uintmax_t kMaxCubeFileBytes = 32ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxCubeValues = 65U * 65U * 65U * 3U;
+
 std::optional<LookCubeLut> LoadCubeLutUncached(const std::filesystem::path &path) {
+  std::error_code sizeEc;
+  const auto fileBytes = std::filesystem::file_size(path, sizeEc);
+  if (sizeEc || fileBytes > kMaxCubeFileBytes) {
+    return std::nullopt;
+  }
   std::ifstream input(path, std::ios::binary);
   if (!input.is_open()) {
     return std::nullopt;
@@ -2340,16 +2522,18 @@ std::optional<LookCubeLut> LoadCubeLutUncached(const std::filesystem::path &path
   LookCubeLut lut;
   std::string line;
   while (std::getline(input, line)) {
+    line.erase(0, line.find_first_not_of(" \t"));
     if (line.empty() || line[0] == '#') {
-      continue;
-    }
-    if (line.rfind("TITLE", 0) == 0 || line.rfind("DOMAIN_", 0) == 0) {
       continue;
     }
     if (line.rfind("LUT_3D_SIZE", 0) == 0) {
       std::istringstream sizeStream(line);
       std::string label;
       sizeStream >> label >> lut.size;
+      continue;
+    }
+    // Any other keyword (TITLE, DOMAIN_*, LUT_3D_INPUT_RANGE) is metadata, never a data row.
+    if (std::isalpha(static_cast<unsigned char>(line[0]))) {
       continue;
     }
     std::istringstream valueStream(line);
@@ -2362,16 +2546,19 @@ std::optional<LookCubeLut> LoadCubeLutUncached(const std::filesystem::path &path
     lut.rgb.push_back(r);
     lut.rgb.push_back(g);
     lut.rgb.push_back(b);
+    if (lut.rgb.size() > kMaxCubeValues) {
+      return std::nullopt;
+    }
   }
-  if (lut.size <= 1) {
+  // Mirrors macOS: CIColorCube caps at 65; surplus rows mean a shifted lattice.
+  if (lut.size <= 1 || lut.size > 65) {
     return std::nullopt;
   }
   const size_t expected = static_cast<size_t>(lut.size) * static_cast<size_t>(lut.size) *
                           static_cast<size_t>(lut.size) * 3U;
-  if (lut.rgb.size() < expected) {
+  if (lut.rgb.size() != expected) {
     return std::nullopt;
   }
-  lut.rgb.resize(expected);
   return lut;
 }
 
@@ -2508,6 +2695,8 @@ std::optional<std::filesystem::path> ApplyLookLutToPath(
     const std::filesystem::path &sourcePath,
     const std::filesystem::path &destPath,
     const std::string &lookId,
+    const std::optional<std::filesystem::path> &lutPath,
+    const std::optional<LookFinishingParams> &finishing,
     float intensityPercent,
     uint32_t maxPixelSize,
     float jpegQuality) {
@@ -2521,13 +2710,17 @@ std::optional<std::filesystem::path> ApplyLookLutToPath(
   const bool applyLut = lookId != "original" && intensityPercent > 0.0f;
   std::optional<LookCubeLut> lut;
   if (applyLut) {
-    const auto cubePath = ResolveLookCubePath(lookId);
+    const auto cubePath = lutPath.has_value() ? lutPath : ResolveLookCubePath(lookId);
     if (!cubePath.has_value()) {
       throw std::runtime_error(
           "Look LUT (.cube) is missing next to the app (Assets/Looks)");
     }
-    lut = LoadCubeLut(*cubePath);
+    // Custom LUTs skip the cache: each revision has its own path and is baked rarely.
+    lut = lutPath.has_value() ? LoadCubeLutUncached(*cubePath) : LoadCubeLut(*cubePath);
     if (!lut.has_value()) {
+      if (lutPath.has_value()) {
+        throw ExportFailure("ELOOK_LUT_PARSE", "Look LUT file could not be parsed");
+      }
       throw std::runtime_error(
           "Apply look could not parse Look LUT (.cube) file");
     }
@@ -2594,10 +2787,9 @@ std::optional<std::filesystem::path> ApplyLookLutToPath(
       }
     }
 
-    if ((lookId == "warmRomantic" || lookId == "cleanNatural" || lookId == "filmMood") &&
-        intensityT > 0.0f) {
+    if (finishing.has_value() && intensityT > 0.0f) {
       ApplyLookFinishingBgra(
-          lookId,
+          *finishing,
           destData,
           pixels.width,
           pixels.height,
@@ -2609,14 +2801,134 @@ std::optional<std::filesystem::path> ApplyLookLutToPath(
   EnsureDirectory(destPath.parent_path());
   std::error_code removeError;
   std::filesystem::remove(destPath, removeError);
-  if (!WriteSoftwareBitmapJpeg(output, destPath, jpegQuality)) {
+  std::vector<uint8_t> jpegBytes;
+  try {
+    jpegBytes = EncodeSoftwareBitmapJpeg(output, jpegQuality);
+  } catch (...) {
+    throw std::runtime_error("Apply look could not encode the baked JPEG");
+  }
+  SetLastError(0);
+  errno = 0;
+  if (!WriteBytesToPath(destPath, jpegBytes)) {
+    const DWORD win32Error = GetLastError();
+    const int posixError = errno;
+    std::error_code cleanupError;
+    std::filesystem::remove(destPath, cleanupError);
+    if (const char *code = ExportCodeForErrors(win32Error, posixError)) {
+      ThrowExportFailure(code);
+    }
     throw std::runtime_error(
-        "Apply look could not write the baked JPEG to export staging");
+        "Apply look could not write the baked JPEG to export staging (error " +
+        std::to_string(win32Error) + ")");
   }
   return destPath;
 }
 
+// One path segment: no separators, parent reference or drive/stream colon.
+bool IsSafePathSegment(const std::string &segment) {
+  return !segment.empty() && segment != "." && segment.find_first_of("/\\:") == std::string::npos &&
+         segment.find("..") == std::string::npos && segment.find('\0') == std::string::npos;
+}
+
+bool IsRunningAsPackagedApp() noexcept {
+  UINT32 length = 0;
+  return GetCurrentPackageFullName(&length, nullptr) != APPMODEL_ERROR_NO_PACKAGE;
+}
+
+// MSIX redirects new AppData files to the package's LocalCache\Local, while an
+// existing unpackaged culling-albums folder still canonicalizes to the real
+// AppData path. A LUT can sit under either, so both canonical roots count.
+std::vector<std::filesystem::path> CanonicalAlbumRoots() {
+  std::vector<std::filesystem::path> roots;
+  std::error_code ec;
+  auto root = std::filesystem::canonical(CullingAlbumsRootDirectory(), ec);
+  if (!ec) {
+    roots.push_back(std::move(root));
+  }
+  if (IsRunningAsPackagedApp()) {
+    const std::filesystem::path cache(ApplicationData::Current().LocalCacheFolder().Path().c_str());
+    auto redirected = std::filesystem::canonical(cache / L"Local" / L"Gump" / L"culling-albums", ec);
+    if (!ec) {
+      roots.push_back(std::move(redirected));
+    }
+  }
+  return roots;
+}
+
+bool IsStrictlyInside(const std::filesystem::path &root, const std::filesystem::path &path) {
+  const auto [rootEnd, pathEnd] = std::mismatch(root.begin(), root.end(), path.begin(), path.end());
+  return rootEnd == root.end() && pathEnd != path.end();
+}
+
+// Canonical lutPath when it sits inside culling-albums after resolving links; throws otherwise.
+std::filesystem::path ResolveLutPathInsideAlbums(const std::string &lutPathUtf8) {
+  if (lutPathUtf8.find('\0') != std::string::npos) {
+    throw ExportFailure("EINVAL", "Look LUT must be inside the album storage");
+  }
+  const std::filesystem::path raw(ToWide(lutPathUtf8));
+  for (const auto &part : raw) {
+    if (part == L"..") {
+      throw ExportFailure("EINVAL", "Look LUT must be inside the album storage");
+    }
+  }
+  if (!raw.is_absolute()) {
+    throw ExportFailure("EINVAL", "Look LUT must be inside the album storage");
+  }
+  const auto roots = CanonicalAlbumRoots();
+  if (roots.empty()) {
+    throw ExportFailure("ELOOK_LUT_MISSING", "Look LUT file is missing");
+  }
+  std::error_code ec;
+  const auto resolved = std::filesystem::canonical(raw, ec);
+  if (ec) {
+    throw ExportFailure("ELOOK_LUT_MISSING", "Look LUT file is missing");
+  }
+  for (const auto &root : roots) {
+    if (IsStrictlyInside(root, resolved)) {
+      return resolved;
+    }
+  }
+  throw ExportFailure("EINVAL", "Look LUT must be inside the album storage");
+}
+
 } // namespace
+
+void GumpLocalStorage::WriteAlbumLookFile(
+    std::string albumId,
+    std::string fileName,
+    std::string text,
+    ReactPromiseJS &&promise) noexcept {
+  RunAsync(
+      [albumId = std::move(albumId), fileName = std::move(fileName), text = std::move(text)]() {
+        if (!IsSafePathSegment(albumId) || !IsSafePathSegment(fileName)) {
+          throw ExportFailure("EINVAL", "Album id and file name must be plain names");
+        }
+        const auto looksDir = CullingAlbumDirectory(albumId) / L"looks";
+        std::filesystem::create_directories(looksDir);
+        const auto destPath = looksDir / std::filesystem::path(ToWide(fileName));
+        auto tempPath = destPath;
+        tempPath += L".tmp";
+        {
+          std::ofstream output(tempPath, std::ios::binary | std::ios::trunc);
+          output.write(text.data(), static_cast<std::streamsize>(text.size()));
+          output.close();
+          if (!output) {
+            std::error_code removeEc;
+            std::filesystem::remove(tempPath, removeEc);
+            throw std::runtime_error("Write look file failed");
+          }
+        }
+        std::error_code renameEc;
+        std::filesystem::rename(tempPath, destPath, renameEc);
+        if (renameEc) {
+          std::error_code removeEc;
+          std::filesystem::remove(tempPath, removeEc);
+          throw std::filesystem::filesystem_error("Write look file failed", renameEc);
+        }
+        return winrtRN::JSValue(ToUtf8(destPath.wstring()));
+      },
+      std::move(promise));
+}
 
 void GumpLocalStorage::ApplyLook(
     std::string sourceUri,
@@ -2625,17 +2937,26 @@ void GumpLocalStorage::ApplyLook(
     double intensity,
     double maxPixelSize,
     double jpegQuality,
+    winrtRN::JSValue finishing,
+    winrtRN::JSValue lutPath,
     ReactPromiseJS &&promise) noexcept {
   RunAsync(
       [sourceUri = std::move(sourceUri),
        destPath = std::move(destPath),
        lookId = std::move(lookId),
+       finishingParams = ParseLookFinishing(finishing),
+       lutPathUtf8 = lutPath.Type() == winrtRN::JSValueType::String ? lutPath.AsString()
+                                                                     : std::string{},
        intensity,
        maxPixelSize,
        jpegQuality]() {
+        std::optional<std::filesystem::path> resolvedLutPath;
+        if (!lutPathUtf8.empty()) {
+          resolvedLutPath = ResolveLutPathInsideAlbums(lutPathUtf8);
+        }
         const auto sourcePath = PathFromUri(sourceUri);
         if (sourcePath.empty() || !std::filesystem::exists(sourcePath)) {
-          throw std::runtime_error("Apply look source file not found");
+          throw ExportFailure("E_SOURCE_MISSING", "Source file is missing", 1);
         }
         if (destPath.empty()) {
           throw std::runtime_error("Apply look destination path is empty");
@@ -2644,7 +2965,7 @@ void GumpLocalStorage::ApplyLook(
         const std::string resolvedLookId = lookId.empty() ? "original" : lookId;
         const float intensityPercent = static_cast<float>(intensity);
         if (resolvedLookId != "original" && intensityPercent > 0.0f &&
-            !ResolveLookCubePath(resolvedLookId).has_value()) {
+            !resolvedLutPath.has_value() && !ResolveLookCubePath(resolvedLookId).has_value()) {
           throw std::runtime_error(
               "Look LUT (.cube) is missing next to the app (Assets/Looks). "
               "Rebuild or reinstall GUMP Desktop.");
@@ -2654,6 +2975,8 @@ void GumpLocalStorage::ApplyLook(
             sourcePath,
             std::filesystem::path(ToWide(destPath)),
             resolvedLookId,
+            resolvedLutPath,
+            finishingParams,
             intensityPercent,
             maxPixelSize > 0 ? static_cast<uint32_t>(maxPixelSize) : kDetailMaxPixelSize,
             jpegQuality > 0 ? static_cast<float>(jpegQuality) : kDetailJpegQuality);

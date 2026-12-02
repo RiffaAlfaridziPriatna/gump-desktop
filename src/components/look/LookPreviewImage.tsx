@@ -1,13 +1,15 @@
-import {bakeLookPreviewUri} from '@lib/look/bakeLook';
+import {useAlbumCustomLookSource} from '@context/albumCustomLook';
+import {hasBakeableLook} from '@lib/look/bakeLook';
 import {
-  DEFAULT_LOOK_INTENSITY,
-  hasAppliedLook,
-  type LookId,
-} from '@lib/look/types';
+  bakeLookPreviewUri,
+  getCachedLookPreviewUri,
+} from '@lib/look/bakeLookPreview';
+import type {LookId} from '@lib/look/types';
 import {getErrorMessage} from '@lib/observability';
 import {memo, useEffect, useState} from 'react';
 import {
   Image,
+  Platform,
   type ImageErrorEventData,
   type ImageLoadEventData,
   type ImageStyle,
@@ -16,7 +18,7 @@ import {
 } from 'react-native';
 
 type LookPreviewImageProps = {
-  /** Oriented display URI (thumb/detail). Used when look is original / intensity 0. */
+  /** Oriented display URI (thumb/detail). Used when look is original. */
   uri: string;
   /**
    * Optional bake source (album master). Prefer this for LUT bake when display
@@ -24,7 +26,6 @@ type LookPreviewImageProps = {
    */
   bakeSourceUri?: string | null;
   lookId?: LookId | null;
-  lookIntensity?: number | null;
   style?: StyleProp<ImageStyle>;
   onLoad?: (event: NativeSyntheticEvent<ImageLoadEventData>) => void;
   onError?: (event: NativeSyntheticEvent<ImageErrorEventData>) => void;
@@ -34,37 +35,46 @@ const PREVIEW_DEBOUNCE_MS = 90;
 
 /**
  * In-app look preview via the same native .cube LUT bake used for Export/Upload.
- * When a look is applied, holds gray (renders nothing) until the baked URI is
- * ready — never paints the ungraded source first (avoids original→look flash).
+ * First paint of a look holds gray until bake is ready. Later toggles keep the
+ * previous frame (e.g. Before) until After arrives — clearing caused flicker.
  */
 export const LookPreviewImage = memo(function LookPreviewImage({
   uri,
   bakeSourceUri,
   lookId = 'original',
-  lookIntensity = DEFAULT_LOOK_INTENSITY,
   style,
   onLoad,
   onError,
 }: LookPreviewImageProps) {
-  const intensity = lookIntensity ?? DEFAULT_LOOK_INTENSITY;
   const bakeUri = bakeSourceUri || uri;
-  const needsLookBake =
-    Boolean(bakeUri) && hasAppliedLook(lookId) && intensity > 0;
-  const [displayUri, setDisplayUri] = useState(() =>
-    needsLookBake ? '' : uri,
-  );
+  const albumCustom = useAlbumCustomLookSource();
+  const custom = lookId === 'custom' ? albumCustom : undefined;
+  const lookBakeable =
+    lookId != null && hasBakeableLook(lookId, custom?.customLook?.revision);
+  const needsLookBake = Boolean(bakeUri) && lookBakeable;
+  const [displayUri, setDisplayUri] = useState(() => {
+    if (!needsLookBake) {
+      return uri;
+    }
+    return getCachedLookPreviewUri(bakeUri, lookId!, custom) ?? '';
+  });
 
   useEffect(() => {
-    if (!uri || !hasAppliedLook(lookId) || intensity <= 0) {
+    if (!uri || !lookBakeable || lookId == null) {
       setDisplayUri(uri);
       return;
     }
 
-    // Hold empty until bake finishes — do not show ungraded source.
-    setDisplayUri('');
+    const cached = getCachedLookPreviewUri(bakeUri, lookId, custom);
+    if (cached) {
+      setDisplayUri(cached);
+      return;
+    }
+
+    // Keep the current frame until bake finishes (Before→After, look switch).
     let cancelled = false;
     const timer = setTimeout(() => {
-      bakeLookPreviewUri(bakeUri, lookId, intensity)
+      bakeLookPreviewUri(bakeUri, lookId, custom)
         .then(bakedUri => {
           if (!cancelled && bakedUri) {
             setDisplayUri(bakedUri);
@@ -90,7 +100,7 @@ export const LookPreviewImage = memo(function LookPreviewImage({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [bakeUri, intensity, lookId, uri]);
+  }, [bakeUri, custom, lookBakeable, lookId, uri]);
 
   if (!uri || !displayUri) {
     return null;
@@ -98,6 +108,8 @@ export const LookPreviewImage = memo(function LookPreviewImage({
 
   return (
     <Image
+      // XAML Image kept the old bitmap when source switched back (Before stuck).
+      key={Platform.OS === 'windows' ? displayUri : undefined}
       source={{uri: displayUri}}
       style={style}
       onLoad={onLoad}

@@ -1,3 +1,10 @@
+import {resolveLookId, type LookId} from '../valueObjects/Look';
+import {parseCustomLook, requireCustomLook, type CustomLook} from '../valueObjects/LookFinishing';
+import {
+  DEFAULT_AI_SELECTION_LEVEL,
+  isAiSelectionLevel,
+  type AiSelectionLevel,
+} from '../valueObjects/AiSelection';
 export class AlbumCover {
   readonly thumbnail: string | null;
   readonly small: string | null;
@@ -46,6 +53,9 @@ export class CulledAlbum {
   private _cullingHasUploads: boolean;
   private _nextFaceClusterId: number;
   private _nextPhotoBatchId: number;
+  private _defaultLookId: LookId = 'original';
+  private _customLook: CustomLook | null;
+  private _aiSelectionLevel: AiSelectionLevel;
   private _totalPhotos: number;
   private _totalStorage: number;
   private _syncedMediaCount: number | null;
@@ -67,6 +77,9 @@ export class CulledAlbum {
     cullingHasUploads?: boolean;
     nextFaceClusterId?: number;
     nextPhotoBatchId?: number;
+    defaultLookId?: unknown;
+    customLook?: unknown;
+    aiSelectionLevel?: unknown;
     totalPhotos?: number;
     totalStorage?: number;
     syncedMediaCount?: number | null;
@@ -93,6 +106,11 @@ export class CulledAlbum {
       data.nextPhotoBatchId >= 1
         ? data.nextPhotoBatchId
         : 1;
+    this._customLook = parseCustomLook(data.customLook);
+    this.setDefaultLookId(data.defaultLookId);
+    this._aiSelectionLevel = isAiSelectionLevel(data.aiSelectionLevel)
+      ? data.aiSelectionLevel
+      : DEFAULT_AI_SELECTION_LEVEL;
     this._totalPhotos = data.totalPhotos ?? 0;
     this._totalStorage = data.totalStorage ?? 0;
     this._syncedMediaCount = data.syncedMediaCount ?? null;
@@ -117,6 +135,17 @@ export class CulledAlbum {
 
   get nextPhotoBatchId(): number {
     return this._nextPhotoBatchId;
+  }
+
+  get defaultLookId(): LookId {
+    return this._defaultLookId;
+  }
+  get customLook(): CustomLook | null {
+    return this._customLook;
+  }
+
+  get aiSelectionLevel(): AiSelectionLevel {
+    return this._aiSelectionLevel;
   }
 
   get totalPhotos(): number {
@@ -191,6 +220,25 @@ export class CulledAlbum {
     }
   }
 
+  setDefaultLookId(lookId: unknown): void {
+    this._defaultLookId = resolveLookId(lookId, this._customLook !== null);
+  }
+
+  replaceCustomLook(customLook: CustomLook): void {
+    this._customLook = requireCustomLook(customLook);
+  }
+
+  removeCustomLook(): void {
+    this._customLook = null;
+    this.setDefaultLookId(this._defaultLookId);
+  }
+
+  setAiSelectionLevel(level: unknown): void {
+    this._aiSelectionLevel = isAiSelectionLevel(level)
+      ? level
+      : DEFAULT_AI_SELECTION_LEVEL;
+  }
+
   updateTotals(photoCount: number, storageBytes: number): void {
     this._totalPhotos = photoCount;
     this._totalStorage = storageBytes;
@@ -214,6 +262,9 @@ export class CulledAlbum {
       cullingHasUploads: this._cullingHasUploads,
       nextFaceClusterId: this._nextFaceClusterId,
       nextPhotoBatchId: this._nextPhotoBatchId,
+      defaultLookId: this._defaultLookId,
+      customLook: this._customLook,
+      aiSelectionLevel: this._aiSelectionLevel,
       totalPhotos: this._totalPhotos,
       totalStorage: this._totalStorage,
       syncedMediaCount: this._syncedMediaCount,
@@ -238,6 +289,9 @@ export class CulledAlbum {
       cullingHasUploads: data.cullingHasUploads,
       nextFaceClusterId: data.nextFaceClusterId,
       nextPhotoBatchId: data.nextPhotoBatchId,
+      defaultLookId: data.defaultLookId,
+      customLook: data.customLook,
+      aiSelectionLevel: data.aiSelectionLevel,
       totalPhotos: data.totalPhotos,
       totalStorage: data.totalStorage,
       syncedMediaCount: data.syncedMediaCount,

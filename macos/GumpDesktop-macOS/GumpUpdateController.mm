@@ -1,5 +1,11 @@
 #import "GumpUpdateController.h"
 
+#if GUMP_APP_STORE
+@implementation GumpUpdateController
++ (void)bootstrap {}
+@end
+#else
+
 #import <AppKit/AppKit.h>
 #import <Sparkle/Sparkle.h>
 
@@ -330,3 +336,5 @@ static GumpUpdateController *s_shared = nil;
 }
 
 @end
+
+#endif

@@ -5,12 +5,22 @@ import {
 } from '@lib/culling/culledAlbumPhotoFilters';
 import {
   CullFilterKey,
+  DEFAULT_CULL_FILTERS,
   matchesCullFilterKey,
   normalizeCullFilters,
 } from '@lib/culling/cullingUtil';
+import {
+  buildSimilarShotsLayout,
+  toSimilarShotsSections,
+  countGroupedPhotos,
+  reuseSections,
+  type SimilarShotsViewSection,
+} from '@lib/culling/similarShotsView';
+import {buildFilterSummary} from '@lib/culling/filterSummary';
+import {useSimilarShotGroups} from '@hooks/useSimilarShotGroups';
 import {CulledAlbumGridPhoto} from '@components/culling/CulledAlbumPhotoGrid';
 import {APIResponse} from '@services/api';
-import {useCallback, useMemo, useState} from 'react';
+import {useCallback, useMemo, useRef, useState} from 'react';
 
 type FilterKey = CullFilterKey;
 
@@ -25,8 +35,11 @@ const FILTER_KEYS = Object.keys({
 export function useCulledAlbumFilters(
   gridPhotos: CulledAlbumGridPhoto[],
   stats: APIResponse.CullingStats | null,
-  savedFilters?: Partial<Record<FilterKey, boolean>> | null,
+  savedFilters: Partial<Record<FilterKey, boolean>> | null | undefined,
+  albumId: string,
 ) {
+  const {orderedGroups, groupIndexByPhotoId, summaryFor} =
+    useSimilarShotGroups(albumId);
   const [activeFilters, setActiveFilters] = useState<
     Record<FilterKey, boolean>
   >(() => normalizeCullFilters(savedFilters));
@@ -43,7 +56,21 @@ export function useCulledAlbumFilters(
     [selectionFilter, starRatingFilter],
   );
 
-  const filteredPhotos = useMemo(() => {
+  const layout = useMemo(
+    () =>
+      buildSimilarShotsLayout({
+        photos: gridPhotos,
+        orderedGroups,
+        activeFilters,
+        gridFilters,
+      }),
+    [activeFilters, gridFilters, gridPhotos, orderedGroups],
+  );
+
+  const flatPhotos = useMemo(() => {
+    if (layout) {
+      return [];
+    }
     const enabledCullFilters = Object.entries(activeFilters).filter(
       ([, enabled]) => enabled,
     ) as Array<[FilterKey, boolean]>;
@@ -71,18 +98,80 @@ export function useCulledAlbumFilters(
     activeFilters,
     gridFilters,
     gridPhotos,
+    layout,
     selectionFilter,
     starRatingFilter,
   ]);
 
-  const selectedCount = useMemo(
+  const filteredPhotos = layout ? layout.photos : flatPhotos;
+  // summaryFor changes on every photo write; keep sections (and the grid's
+  // renderRow) stable unless the header text or structure really changed.
+  const sectionsRef = useRef<SimilarShotsViewSection[] | undefined>(undefined);
+  const sections = useMemo(
     () =>
-      stats?.mySelections ??
-      gridPhotos.filter(photo => photo.analysis?.selected).length,
-    [gridPhotos, stats],
+      reuseSections(
+        sectionsRef.current,
+        layout ? toSimilarShotsSections(layout, summaryFor) : undefined,
+      ),
+    [layout, summaryFor],
+  );
+  sectionsRef.current = sections;
+  // Badge only in the flat grid; the grouped view shows the count in its header.
+  // orderedGroups is already live-filtered, so its length equals summaryFor's
+  // shotCount, but stays stable across pick toggles (summaryFor does not).
+  const getSimilarShotCount = useMemo(() => {
+    if (layout) {
+      return undefined;
+    }
+    return (photoId: string) => {
+      const groupIndex = groupIndexByPhotoId.get(photoId);
+      return groupIndex === undefined
+        ? undefined
+        : orderedGroups[groupIndex]?.photoIds.length;
+    };
+  }, [groupIndexByPhotoId, layout, orderedGroups]);
+  const clearFilters = useCallback(() => {
+    setActiveFilters({...DEFAULT_CULL_FILTERS});
+    setSelectionFilter(null);
+    setStarRatingFilter([]);
+  }, []);
+  const filter = useMemo(() => {
+    const {labels, showSimilarNote} = buildFilterSummary(
+      activeFilters,
+      selectionFilter,
+      starRatingFilter,
+    );
+    return {
+      labels,
+      showSimilarNote,
+      onClear: clearFilters,
+      // Picked-only empties keep their own hint (phase 3a).
+      noResults:
+        filteredPhotos.length === 0 &&
+        labels.length > 0 &&
+        selectionFilter !== 'selected',
+    };
+  }, [
+    activeFilters,
+    clearFilters,
+    filteredPhotos.length,
+    selectionFilter,
+    starRatingFilter,
+  ]);
+  const gridView = useMemo(
+    () => ({photos: filteredPhotos, sections, getSimilarShotCount, filter}),
+    [filteredPhotos, sections, getSimilarShotCount, filter],
   );
 
-  const actionCount = filteredPhotos.length;
+  const hasActiveFilter =
+    selectionFilter !== null ||
+    starRatingFilter.length > 0 ||
+    Object.values(activeFilters).some(Boolean);
+
+  const groupedCount = useMemo(
+    () => countGroupedPhotos(orderedGroups),
+    [orderedGroups],
+  );
 
   const filterCounts = useMemo(() => {
     if (stats) {
@@ -91,7 +180,7 @@ export function useCulledAlbumFilters(
         maybe: stats.maybe,
         blurred: stats.blurred,
         closedEyes: stats.closedEyes,
-        duplicated: stats.duplicated,
+        duplicated: groupedCount || stats.duplicated,
       } as Record<FilterKey, number>;
     }
 
@@ -110,8 +199,11 @@ export function useCulledAlbumFilters(
       }
     }
 
+    if (groupedCount > 0) {
+      counts.duplicated = groupedCount;
+    }
     return counts;
-  }, [gridPhotos, stats]);
+  }, [gridPhotos, groupedCount, stats]);
 
   const toggleFilter = useCallback((key: FilterKey) => {
     setActiveFilters(current => ({...current, [key]: !current[key]}));
@@ -121,12 +213,11 @@ export function useCulledAlbumFilters(
     activeFilters,
     selectionFilter,
     starRatingFilter,
-    filteredPhotos,
-    actionPhotos: filteredPhotos,
+    gridView,
     filterCounts,
-    selectedCount,
-    actionCount,
+    hasActiveFilter,
     toggleFilter,
+    clearFilters,
     setSelectionFilter,
     setStarRatingFilter,
   };

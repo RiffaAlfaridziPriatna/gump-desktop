@@ -1,6 +1,7 @@
 import {FileAsset} from '@services/upload/types';
 import {NativeDetectedFace} from '@lib/culledAlbum/types';
 import {describeFileUri} from '@lib/observability/serializeError';
+import {LOOK_BAKE_INTENSITY, type NativeLookFinishing} from '@lib/look/types';
 import {wrapError} from '@lib/observability/AppError';
 import {NativeModules, Platform} from 'react-native';
 
@@ -63,7 +64,19 @@ type NativeLocalStorageModule = {
     intensity: number,
     maxPixelSize: number,
     jpegQuality: number,
+    finishing: NativeLookFinishing | null,
+    lutPath: string | null,
   ) => Promise<{uri: string | null; path?: string | null; size?: number | null}>;
+  writeAlbumLookFile?: (
+    albumId: string,
+    fileName: string,
+    text: string,
+  ) => Promise<string>;
+  readFileSlice?: (
+    uri: string,
+    start: number,
+    end: number,
+  ) => Promise<{data: string; size: number}>;
 };
 
 const NativeLocalStorage = NativeModules.GumpLocalStorage as
@@ -407,9 +420,11 @@ export async function applyLookToJpeg(options: {
   sourceUri: string;
   destPath: string;
   lookId: string;
-  intensity: number;
   maxPixelSize: number;
   jpegQuality: number;
+  finishing?: NativeLookFinishing;
+  /** Absolute `.cube` path inside culling-albums (custom look); native rejects anything else. */
+  lutPath?: string;
 }): Promise<ApplyLookNativeResult> {
   if (!hasNativeLocalStorage() || !NativeLocalStorage?.applyLook) {
     throw new Error(
@@ -421,9 +436,11 @@ export async function applyLookToJpeg(options: {
     normalizeNativeFileUri(options.sourceUri),
     options.destPath,
     options.lookId,
-    options.intensity,
+    LOOK_BAKE_INTENSITY,
     options.maxPixelSize,
     options.jpegQuality,
+    options.finishing ?? null,
+    options.lutPath ?? null,
   );
 
   const size =
@@ -436,6 +453,52 @@ export async function applyLookToJpeg(options: {
     path: result.path ?? null,
     size,
   };
+}
+
+/**
+ * Writes `text` to `culling-albums/<albumId>/looks/<fileName>` and returns the absolute path.
+ * Native rejects `EINVAL` when either segment holds a separator or `..`.
+ */
+export async function writeAlbumLookFile(
+  albumId: string,
+  fileName: string,
+  text: string,
+): Promise<string> {
+  if (!hasNativeLocalStorage() || !NativeLocalStorage?.writeAlbumLookFile) {
+    throw new Error(
+      'Album look file write is not available. Build the app with GumpLocalStorage writeAlbumLookFile.',
+    );
+  }
+  return NativeLocalStorage.writeAlbumLookFile(albumId, fileName, text);
+}
+
+/** Decodes base64 UTF-8 bytes (BOM dropped, like fetch().text()); throws URIError on invalid UTF-8. */
+export function decodeBase64Utf8(base64: string): string {
+  const binary = globalThis.atob(base64);
+  let percentEncoded = '';
+  for (let i = 0; i < binary.length; i++) {
+    percentEncoded += `%${binary.charCodeAt(i).toString(16).padStart(2, '0')}`;
+  }
+  return decodeURIComponent(percentEncoded).replace(/^﻿/, '');
+}
+
+/**
+ * Reads a small local text file as UTF-8. Native first: Windows pickers return
+ * raw `C:\...` paths, which `fetch` cannot read.
+ */
+export async function readLocalTextFile(
+  uri: string,
+  byteSize: number,
+): Promise<string> {
+  if (NativeLocalStorage?.readFileSlice) {
+    const result = await NativeLocalStorage.readFileSlice(uri, 0, byteSize);
+    return decodeBase64Utf8(result.data);
+  }
+  const response = await fetch(normalizeNativeFileUri(uri));
+  if (!response.ok) {
+    throw new Error(`Local file read failed (${response.status})`);
+  }
+  return response.text();
 }
 
 /** Byte length of a local file URI (used when native bake omits size). */
