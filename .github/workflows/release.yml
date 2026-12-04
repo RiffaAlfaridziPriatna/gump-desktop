@@ -58,7 +58,7 @@ jobs:
   build-macos:
     name: Build macOS
     needs: [assert-on-main]
-    runs-on: macos-14
+    runs-on: macos-15
     outputs:
       version: ${{ steps.version.outputs.version }}
       artifact_name: ${{ steps.version.outputs.artifact_name }}
@@ -78,7 +78,7 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      # macos-14 default Xcode is 15.4; react-native-macos requires >= 16.1
+      # Pin Xcode to keep the release toolchain stable across runner image updates.
       - name: Select Xcode 16.2
         run: sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
 
