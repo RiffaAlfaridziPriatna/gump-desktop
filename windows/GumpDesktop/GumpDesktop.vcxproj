@@ -87,24 +87,37 @@
       </AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>shell32.lib;user32.lib;gdi32.lib;windowsapp.lib;Microsoft.WindowsAppRuntime.Bootstrap.lib;WinSparkle.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>shell32.lib;user32.lib;gdi32.lib;windowsapp.lib;Microsoft.WindowsAppRuntime.Bootstrap.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <!-- Delay-load so missing Bootstrap.dll fails inside WinMain (MessageBox) instead of a pre-main OS loader dialog. -->
       <DelayLoadDLLs>Microsoft.WindowsAppRuntime.Bootstrap.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(Platform)'=='x64'">
+  <ItemDefinitionGroup Condition="'$(GumpWindowsStore)'=='true'">
+    <None>
+      <DeploymentContent>true</DeploymentContent>
+    </None>
+    <ClCompile>
+      <PreprocessorDefinitions>GUMP_UPDATES_ENABLED=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(GumpWindowsStore)'!='true'">
+    <Link>
+      <AdditionalDependencies>WinSparkle.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(GumpWindowsStore)'!='true' And '$(Platform)'=='x64'">
     <Link>
       <AdditionalLibraryDirectories>$(MSBuildThisFileDirectory)vendor\WinSparkle\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(Platform)'=='Win32'">
+  <ItemDefinitionGroup Condition="'$(GumpWindowsStore)'!='true' And '$(Platform)'=='Win32'">
     <Link>
       <AdditionalLibraryDirectories>$(MSBuildThisFileDirectory)vendor\WinSparkle\x86;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(Platform)'=='ARM64'">
+  <ItemDefinitionGroup Condition="'$(GumpWindowsStore)'!='true' And '$(Platform)'=='ARM64'">
     <Link>
       <AdditionalLibraryDirectories>$(MSBuildThisFileDirectory)vendor\WinSparkle\ARM64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
@@ -682,19 +695,22 @@
       <Link>Assets\Fonts\Inter-SemiBold.ttf</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <None Include="vendor\WinSparkle\x64\WinSparkle.dll" Condition="'$(Platform)'=='x64'">
+    <None Include="vendor\WinSparkle\x64\WinSparkle.dll" Condition="'$(GumpWindowsStore)'!='true' And '$(Platform)'=='x64'">
       <Link>WinSparkle.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <None Include="vendor\WinSparkle\x86\WinSparkle.dll" Condition="'$(Platform)'=='Win32'">
+    <None Include="vendor\WinSparkle\x86\WinSparkle.dll" Condition="'$(GumpWindowsStore)'!='true' And '$(Platform)'=='Win32'">
       <Link>WinSparkle.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <None Include="vendor\WinSparkle\ARM64\WinSparkle.dll" Condition="'$(Platform)'=='ARM64'">
+    <None Include="vendor\WinSparkle\ARM64\WinSparkle.dll" Condition="'$(GumpWindowsStore)'!='true' And '$(Platform)'=='ARM64'">
       <Link>WinSparkle.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
+  <Target Name="RemoveDirectUpdaterFromStoreOutput" BeforeTargets="PrepareForBuild" Condition="'$(GumpWindowsStore)'=='true'">
+    <Delete Files="$(OutDir)WinSparkle.dll" />
+  </Target>
   <Target Name="EnsureReactNativeWindowsTargets" BeforeTargets="PrepareForBuild">
     <PropertyGroup>
       <ErrorText>This project references targets in your node_modules\react-native-windows folder. The missing file is {0}.</ErrorText>

@@ -4,7 +4,9 @@
 #include "GumpVersion.h"
 #include "resource.h"
 
+#if GUMP_UPDATES_ENABLED
 #include "winsparkle.h"
+#endif
 
 #include <shellapi.h>
 

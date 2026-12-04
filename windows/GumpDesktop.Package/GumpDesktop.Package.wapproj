@@ -46,7 +46,11 @@
     <Import Project="$(ReactNativeWindowsDir)\PropertySheets\External\Microsoft.ReactNative.Composition.Package.props" Condition="Exists('$(ReactNativeWindowsDir)\PropertySheets\External\Microsoft.ReactNative.Composition.Package.props')" />
   </ImportGroup>
   <ItemGroup>
-    <AppxManifest Include="Package.appxmanifest">
+    <AppxManifest Include="Package.appxmanifest" Condition="'$(GumpWindowsStore)'!='true'">
+      <SubType>Designer</SubType>
+    </AppxManifest>
+    <AppxManifest Include="$(GumpStoreManifest)" Condition="'$(GumpWindowsStore)'=='true'">
+      <Link>Package.appxmanifest</Link>
       <SubType>Designer</SubType>
     </AppxManifest>
   </ItemGroup>
@@ -79,6 +83,9 @@
     <Import Project="$(ReactNativeWindowsDir)\PropertySheets\External\Microsoft.ReactNative.Composition.Package.targets" Condition="Exists('$(ReactNativeWindowsDir)\PropertySheets\External\Microsoft.ReactNative.Composition.Package.targets')" />
   </ImportGroup>
   <Import Project="..\NativeModulePackage.targets" />
+  <Target Name="ValidateStoreManifest" BeforeTargets="PrepareForBuild" Condition="'$(GumpWindowsStore)'=='true'">
+    <Error Condition="'$(GumpStoreManifest)'=='' Or !Exists('$(GumpStoreManifest)')" Text="Store builds require the generated GumpStoreManifest. Use npm run build:windows:store." />
+  </Target>
   <Target Name="EnsureReactNativeWindowsTargets" BeforeTargets="PrepareForBuild">
     <PropertyGroup>
       <ErrorText>This project references targets in your node_modules\react-native-windows folder that are missing. The missing file is {0}.</ErrorText>

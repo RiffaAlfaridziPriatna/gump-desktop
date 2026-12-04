@@ -99,6 +99,8 @@ Fetch-based client hitting `https://api.gump.app` with Bearer token auth. Resour
 | `npm run build:macos:appstore` | Archive, validate and upload a production build to App Store Connect |
 | `npm run build:windows` | Release Windows zip (prod, `VERSION.windows`) |
 | `npm run build:windows:staging` | Release Windows zip (staging) |
+| `npm run build:windows:store` | Build and inspect a Microsoft Store upload; no upload or publication |
+| `npm run build:windows:store -- --local-test` | Build and inspect a signed test MSIX bundle without Partner Center registration |
 
 App marketing versions are **per platform**: edit `VERSION.macos` or `VERSION.windows` (not a shared `VERSION`). Channel (`prod` / `local` / `staging`) comes from `GUMP_ENV` or the script/env arg.
 
@@ -125,6 +127,91 @@ npm run build:macos:appstore -- --archive-only
 ```
 
 Each run retains its archive, export options and sanitized logs under `dist/prod/macos/appstore/run.*/`; derived data is separate at `build/macos-appstore/`. A failed archive or validation stops before upload. If upload fails, inspect `upload.log`, fix the reported signing/account/version issue and rerun the command; the previous archive/logs remain available. A successful upload still requires Apple processing, so check the final build number/status in App Store Connect before retrying an upload that may already have been accepted.
+
+### Microsoft Store / local MSIX testing
+
+Run these commands from the repository root on Windows, in **Developer PowerShell for Visual Studio 2022+**. Install the React Native Windows prerequisites, C++ tools for the target architecture, Windows SDK (including MakeAppx, SignTool and Windows App Certification Kit), Node and project dependencies first. `dumpbin.exe`, `makeappx.exe`, and, for local testing, `signtool.exe` must be on PATH. Production `API_BASE_URL` comes from `.env` or the environment. Do not set `SKIP_BUNDLING`.
+
+Store builds use Release and `GumpWindowsStore=true`, exclude WinSparkle linkage/DLLs and update controls, and rebuild to avoid reusing direct-distribution binaries. Each architecture package includes its resources; automatic language/scale resource splitting is disabled for this single-language app. The existing ZIP/MSIX commands retain their direct-distribution behavior. Store manifests are generated per run; the checked-in direct-distribution manifest is not overwritten. `VERSION.windows` owns the package version: three or four numeric parts, major greater than zero, each part at most 65535, and fourth part zero.
+
+#### Test before the developer account is verified
+
+Local mode uses test identity `com.gump.cullyourphotos.test`, publisher `CN=GumpLocalTest`, and display name `GUMP - Cull Your Photos (Test)`. Create a non-exportable signing key in your user certificate store once, using normal Developer PowerShell:
+
+```powershell
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=GumpLocalTest' -FriendlyName 'Gump MSIX local testing' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyUsage DigitalSignature -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddMonths(6)
+$certificateDirectory = Join-Path $env:LOCALAPPDATA 'GumpBuild'
+New-Item -ItemType Directory -Path $certificateDirectory -Force | Out-Null
+Export-Certificate -Cert $cert -FilePath (Join-Path $certificateDirectory 'GumpLocalTest.cer') | Out-Null
+```
+
+Trust the **public `.cer` only** on the test Windows machine. Open a separate administrator PowerShell session under the same Windows user and run this explicit setup step (the build scripts never modify certificate trust):
+
+```powershell
+Import-Certificate -FilePath (Join-Path $env:LOCALAPPDATA 'GumpBuild\GumpLocalTest.cer') -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople'
+```
+
+Return to normal Developer PowerShell. Select `x64` for an x64 test machine, or change it to `ARM64` for a Windows ARM test machine; the matching C++ tools must be installed:
+
+```powershell
+$cert = Get-ChildItem 'Cert:\CurrentUser\My' -CodeSigningCert | Where-Object { $_.Subject -eq 'CN=GumpLocalTest' } | Sort-Object NotAfter -Descending | Select-Object -First 1
+if (!$cert) { throw 'Create the GumpLocalTest signing certificate first.' }
+$env:WINDOWS_STORE_CERT_THUMBPRINT = $cert.Thumbprint
+$env:WINDOWS_STORE_IDENTITY_FILE = ''
+$env:GUMP_ENV = 'prod'
+$env:WINDOWS_ARCH = 'x64'
+npm run build:windows:store -- --local-test
+```
+
+The signing key stays in `CurrentUser\My`; no PFX or password is required. Test artifacts, generated manifest, build configuration, build log and unpacked inspection results remain under a fresh `dist/prod/windows/store/test-*/` directory. The command reports the verified bundle path. No Microsoft developer account is needed for this build or installation. A certificate must be valid, have a private key, allow code signing, and have a subject matching the selected identity's publisher.
+
+Install the bundle from that successful run, including any supplied dependencies for the test architecture:
+
+```powershell
+$testRun = Get-ChildItem 'dist\prod\windows\store' -Directory -Filter 'test-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (!$testRun) { throw 'No local test build exists.' }
+$testBundles = @(Get-ChildItem (Join-Path $testRun.FullName 'AppPackages') -Recurse -File | Where-Object { $_.Extension -in @('.msixbundle', '.appxbundle') })
+if ($testBundles.Count -ne 1) { throw 'Use the bundle path from a successful build run.' }
+$installOptions = @{ Path = $testBundles[0].FullName }
+$dependencyDirectory = Join-Path $testBundles[0].DirectoryName 'Dependencies'
+if (Test-Path -LiteralPath $dependencyDirectory) {
+    $dependencies = @(Get-ChildItem $dependencyDirectory -Recurse -File | Where-Object { $_.Extension -in @('.appx', '.msix') -and $_.Directory.Name -in @($env:WINDOWS_ARCH, 'neutral') })
+    if ($dependencies.Count -gt 0) { $installOptions.DependencyPath = [string[]]$dependencies.FullName }
+}
+Add-AppxPackage @installOptions
+```
+
+Use the successful run path printed by the build if a newer run failed. Install any missing Windows App SDK/Visual C++ runtime prerequisites indicated by Windows; do not count a package as validated merely because it builds on a developer machine.
+
+Test the installed application on a clean Windows device/VM: launch without Metro, login, import photos from a selected folder/external drive, native analysis, review, Apply Look, export to another writable folder, upload, and reopen persisted albums. Close the application, increase `VERSION.windows`, rebuild with the same identity/certificate and install again to test data-preserving upgrades. Run Windows App Certification Kit against the installed package and retain its report. Artifact inspection does not replace these functional tests or Microsoft certification.
+
+#### Build the final upload after Partner Center is ready
+
+Reserve the product name and open its **Product identity** page. Copy the exact package Name, Publisher and Publisher display name, plus the reserved app display name, into an external JSON file. These values are configuration, not credentials; keep signing private keys outside the repository. This setup prompts for the actual portal values:
+
+```powershell
+$identity = [ordered]@{
+    name = Read-Host 'Package/Identity/Name from Product identity'
+    publisher = Read-Host 'Package/Identity/Publisher (complete CN= value)'
+    publisherDisplayName = Read-Host 'Package/Properties/PublisherDisplayName'
+    displayName = Read-Host 'Reserved app display name'
+}
+$identityDirectory = Join-Path $env:LOCALAPPDATA 'GumpBuild'
+New-Item -ItemType Directory -Path $identityDirectory -Force | Out-Null
+$env:WINDOWS_STORE_IDENTITY_FILE = Join-Path $identityDirectory 'store-identity.json'
+$identity | ConvertTo-Json | Set-Content -LiteralPath $env:WINDOWS_STORE_IDENTITY_FILE -Encoding UTF8
+$env:GUMP_ENV = 'prod'
+$env:WINDOWS_ARCH = 'x64'
+npm run build:windows:store
+```
+
+For a combined bundle, set `WINDOWS_ARCH=x64,ARM64` with both toolchains installed and test both architectures. The command retains the `.msixupload`/`.appxupload` and companion packages under `dist/prod/windows/store/upload-*/AppPackages/`. It checks identity/version, requested architectures, required runtime declarations, bundle/native resources, and absence of WinSparkle files/imports. Microsoft signs MSIX Store submissions, so final mode builds unsigned and needs no purchased signing certificate. Companion unsigned packages are not the locally signed test artifact.
+
+To test with the eventual official identity before submission, retain `WINDOWS_STORE_IDENTITY_FILE`, configure a local certificate whose Subject exactly matches its publisher, and use `--local-test`. A different Name/Publisher creates a different package family and may use different local data locations: migration from the temporary test identity to Store identity is not implemented or guaranteed.
+
+Before submission, finish clean-machine tests and WACK, prepare Windows screenshots/logos, description, privacy-policy URL and age ratings, and provide reviewer login instructions if needed. Explain `runFullTrust` as required for the native desktop photo workflow. Upload the exact artifact from the successful run to Partner Center manually; building does not upload, submit review, or publish.
+
+References: [local signing and certificate trust](https://learn.microsoft.com/en-us/windows/msix/package/sign-msix-package-guide), [Store readiness](https://learn.microsoft.com/en-us/windows/apps/publish/store-readiness-checklist), [package uploads](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/upload-app-packages).
 
 ## Project Structure
 

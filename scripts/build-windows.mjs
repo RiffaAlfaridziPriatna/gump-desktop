@@ -6,6 +6,7 @@ import url from 'node:url';
 
 import { applyGumpBuildIdentity } from './gump-env.mjs';
 import { scrubWindowsSolutionOrDie } from './scrub-windows-solution.mjs';
+import { buildWindowsStore, readWindowsStoreConfig } from './build/windows-store.mjs';
 
 const __dirname = url.fileURLToPath(new URL('.', import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -25,7 +26,7 @@ const ARCH_ALIASES = {
 };
 
 const VALID_ENVS = new Set(['prod', 'local', 'staging']);
-const VALID_VARIANTS = new Set(['exe', 'zip', 'portable', 'msix']);
+const VALID_VARIANTS = new Set(['exe', 'zip', 'portable', 'msix', 'store']);
 
 function die(message) {
   console.error(`✗ ${message}`);
@@ -42,9 +43,14 @@ function die(message) {
 function parseArgs(argv) {
   const positional = argv.slice(2).filter(arg => arg !== '--');
   let variant = 'zip';
+  let localTest = false;
   let envName = process.env.GUMP_ENV ?? 'prod';
 
   for (const arg of positional) {
+    if (arg === '--local-test') {
+      localTest = true;
+      continue;
+    }
     if (VALID_VARIANTS.has(arg)) {
       variant = arg === 'portable' ? 'zip' : arg;
       continue;
@@ -54,7 +60,7 @@ function parseArgs(argv) {
       continue;
     }
     die(
-      `Unknown argument '${arg}'. Use: zip | msix, and optional env: prod | local | staging`,
+      `Unknown argument '${arg}'. Use: zip | msix | store [--local-test], and optional env: prod | local | staging`,
     );
   }
 
@@ -62,14 +68,28 @@ function parseArgs(argv) {
     die(`Unknown GUMP_ENV '${envName}'. Use: prod | local | staging`);
   }
 
-  return {variant, envName};
+  if (localTest && variant !== 'store') {
+    die('--local-test is only supported for the store variant.');
+  }
+  if (variant === 'store' && envName !== 'prod') {
+    die('Windows Store builds require GUMP_ENV=prod.');
+  }
+  return {variant, envName, localTest};
 }
 
-const {variant, envName} = parseArgs(process.argv);
+const {variant, envName, localTest} = parseArgs(process.argv);
+
+if (process.platform !== 'win32') {
+  die('Windows builds must run on Windows.');
+}
+const storeConfig = variant === 'store'
+  ? readWindowsStoreConfig(ROOT_DIR, process.env, localTest)
+  : null;
 
 applyGumpBuildIdentity({
   platform: 'windows',
   envName,
+  windowsDistribution: storeConfig ? 'store' : 'direct',
 });
 scrubWindowsSolutionOrDie();
 
@@ -735,10 +755,6 @@ function buildMsix(archs) {
   copyArtifact(latestPackage, DIST_WINDOWS_DIR);
 }
 
-if (process.platform !== 'win32') {
-  die('Windows builds must run on Windows.');
-}
-
 ensureWindowsTooling();
 ensureDir(DIST_WINDOWS_DIR);
 
@@ -754,8 +770,18 @@ switch (variant) {
   case 'msix':
     buildMsix(windowsArchs);
     break;
+  case 'store':
+    run(process.execPath, [REACT_NATIVE_CLI, 'autolink-windows']);
+    scrubWindowsSolutionOrDie();
+    buildWindowsStore(storeConfig, {
+      root: ROOT_DIR,
+      archs: windowsArchs,
+      msbuild: resolveMsbuildExe(windowsArchs),
+      run,
+    });
+    break;
   default:
-    die(`Unknown Windows variant: ${variant}. Use: zip | msix`);
+    die(`Unknown Windows variant: ${variant}. Use: zip | msix | store`);
 }
 
 log(`Done. Output directory: ${DIST_WINDOWS_DIR}/`);

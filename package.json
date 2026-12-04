@@ -23,6 +23,7 @@
     "build:windows:staging": "node scripts/build-windows.mjs zip staging",
     "build:windows:msix": "node scripts/build-windows.mjs msix",
     "build:windows:msix:staging": "node scripts/build-windows.mjs msix staging",
+    "build:windows:store": "node scripts/build-windows.mjs store",
     "build:all": "bash scripts/build.sh all",
     "windows": "node scripts/run-windows.mjs",
     "test:windows": "jest --config jest.config.windows.js",

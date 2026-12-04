@@ -13,7 +13,9 @@
 
 #include "NativeModules.h"
 
+#if GUMP_UPDATES_ENABLED
 #include "winsparkle.h"
+#endif
 
 #include <appmodel.h>
 

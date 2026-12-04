@@ -132,7 +132,7 @@ export function syncWindowsNativeVersionHeader(semver, buildId = 'local') {
 
 /**
  * Load dotenv for GUMP_ENV and stamp APP_VERSION / GIT_SHA / APP_BUILD_ID.
- * @param {{platform?: 'macos' | 'windows', envName?: string}} options
+ * @param {{platform?: 'macos' | 'windows', envName?: string, windowsDistribution?: 'direct' | 'store'}} options
  */
 export function applyGumpBuildIdentity(options = {}) {
   const platform = options.platform ?? process.env.GUMP_PLATFORM ?? 'windows';
@@ -180,7 +180,9 @@ export function applyGumpBuildIdentity(options = {}) {
   }
 
   if (platform === 'windows') {
-    const identityVersion = syncWindowsPackageVersion(process.env.APP_VERSION);
+    const identityVersion = options.windowsDistribution === 'store'
+      ? undefined
+      : syncWindowsPackageVersion(process.env.APP_VERSION);
     if (identityVersion) {
       console.log(`▸ Windows Package.appxmanifest Version=${identityVersion}`);
     }
