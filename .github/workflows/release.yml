@@ -21,7 +21,7 @@ permissions:
   pull-requests: write
 
 jobs:
-  # Refuse tags / workflow_dispatch commits that are not on origin/main.
+  # Refuse release source commits that are not on origin/main.
   # (Daily tag script already uses --target main; this blocks accidental
   # staging/feature tags from producing production artifacts + appcast.)
   assert-on-main:
@@ -31,13 +31,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
           fetch-depth: 0
 
-      - name: Require github.sha is an ancestor of origin/main
+      - name: Require release source is an ancestor of origin/main
         run: |
           set -euo pipefail
           git fetch origin main --prune
-          COMMIT="${{ github.sha }}"
+          COMMIT="$(git rev-parse HEAD)"
           echo "Release commit: ${COMMIT}"
           echo "origin/main:    $(git rev-parse origin/main)"
 
@@ -66,6 +67,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       # Fail in seconds if Xcode Resources point at missing/gitignored files
       # (avoids ~30m compile+notarize for a CpResource miss).
@@ -103,6 +106,25 @@ jobs:
             echo "POSTHOG_HOST=${POSTHOG_HOST:-https://us.i.posthog.com}"
           } > .env
           echo "Wrote .env (API_BASE_URL length=${#API_BASE_URL})"
+
+      # The upstream archive host has a TLS outage; restore the existing 1.30.0 package.
+      - name: Restore pinned ONNX Runtime cache
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="${RUNNER_TEMP}/onnxruntime-c-1.30.0-cocoapods-cache.tar.gz"
+          gh release download build-dependencies \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$(basename "$ARCHIVE")" \
+            --dir "$RUNNER_TEMP"
+          printf '%s  %s\n' \
+            '1bea42a2d19e0e4a44280653b1fb570a2e5e8d5e96da20308404ec807eb78881' \
+            "$ARCHIVE" | shasum -a 256 -c -
+          CACHE_DIR="${HOME}/Library/Caches/CocoaPods/Pods"
+          mkdir -p "$CACHE_DIR"
+          pod --version > "$CACHE_DIR/VERSION"
+          tar -xzf "$ARCHIVE" -C "$CACHE_DIR"
 
       - name: Install CocoaPods
         run: |
@@ -208,6 +230,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -268,6 +292,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
           fetch-depth: 0
 
       - name: Determine release tag
@@ -375,7 +400,7 @@ jobs:
             echo ""
             echo "Appcast: https://raw.githubusercontent.com/${RELEASES_REPO}/main/appcast.xml"
             echo ""
-            echo "Built from \`${{ github.repository }}\` @ \`${{ github.sha }}\`."
+            echo "Built from \`${{ github.repository }}\` @ \`$(git rev-parse HEAD)\`."
           } >"$NOTES_FILE"
 
           if gh release view "$TAG" --repo "$RELEASES_REPO" >/dev/null 2>&1; then
