@@ -115,6 +115,25 @@
     </ItemGroup>
   </Target>
 
+  <!-- DesktopBridge (.wapproj) packages AppxPackagePayload with TargetPath rather than AppxPackagedFile. -->
+  <Target Name="AddAutolinkedDllsToDesktopBridgePayload"
+          AfterTargets="_CalculateInputsForGenerateAppxPackageRecipe"
+          BeforeTargets="_GenerateAppxPackageRecipe;GenerateAppxPackageRecipe;GetAppxPackageItems;GetMsixPackageContents"
+          DependsOnTargets="CollectAutolinkedNativeModuleDlls;CollectWasdkBootstrapDll"
+          Condition="'$(MSBuildProjectExtension)' == '.wapproj'">
+    <PropertyGroup>
+      <_GumpExistingPayloadPaths>;@(AppxPackagePayload->'%(TargetPath)', ';');</_GumpExistingPayloadPaths>
+      <_GumpExistingPayloadPathsLower>$(_GumpExistingPayloadPaths.ToLowerInvariant())</_GumpExistingPayloadPathsLower>
+    </PropertyGroup>
+    <ItemGroup>
+      <_GumpExtraPackageDll Include="@(_ResolvedAutolinkedModuleDll->Distinct());@(_ResolvedWasdkBootstrapDll->Distinct())">
+        <TargetPath>$(_AutolinkAppxEntryName)\%(Filename)%(Extension)</TargetPath>
+      </_GumpExtraPackageDll>
+      <AppxPackagePayload Include="@(_GumpExtraPackageDll)"
+                          Condition="!$(_GumpExistingPayloadPathsLower.Contains(';$([System.String]::new('%(TargetPath)').ToLowerInvariant());'))" />
+    </ItemGroup>
+  </Target>
+
   <Target Name="IncludeAutolinkedNativeModuleDllsInPackage"
           BeforeTargets="_ConvertItems"
           DependsOnTargets="CollectAutolinkedNativeModuleDlls;CollectWasdkBootstrapDll"
