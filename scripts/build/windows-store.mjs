@@ -87,7 +87,8 @@ export function windowsStoreMsbuildArgs(config, root, archs, runDir) {
     '/p:GenerateAppxPackageOnBuild=true',
     '/p:AppxBundle=Always',
     `/p:AppxBundlePlatforms=${archs.map(arch => arch.toLowerCase()).join('|')}`,
-    '/p:AppxBundleAutoResourcePackageQualifiers=',
+    // Keep Language/Scale assets in the main package while keeping a non-empty value for GenerateProjectPriFile.
+    '/p:AppxBundleAutoResourcePackageQualifiers=DXFeatureLevel',
     '/p:AppxDefaultResourceQualifiers=Language=en-US',
     `/p:UapAppxPackageBuildMode=${config.localTest ? 'SideloadOnly' : 'StoreUpload'}`,
     `/p:AppxPackageDir=${path.join(runDir, 'AppPackages')}${path.sep}`,

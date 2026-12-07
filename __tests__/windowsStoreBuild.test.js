@@ -163,7 +163,7 @@ test('builds an unsigned Store upload with an isolated manifest and updater over
     '/t:Rebuild', '/p:Configuration=Release', '/p:GumpWindowsStore=true',
     '/p:AppxBundlePlatforms=x64|arm64', '/p:UapAppxPackageBuildMode=StoreUpload',
     '/p:AppxPackageSigningEnabled=false', '/p:PackageCertificateThumbprint=',
-    '/p:AppxBundleAutoResourcePackageQualifiers=',
+    '/p:AppxBundleAutoResourcePackageQualifiers=DXFeatureLevel',
     '/p:AppxDefaultResourceQualifiers=Language=en-US',
     '/p:UseBundle=true', '/p:UseDevBundle=false',
     `/p:GumpStoreManifest=${path.join(fixture, 'run/Package.appxmanifest')}`,
