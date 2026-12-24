@@ -5,6 +5,8 @@
 #import <React/RCTBundleURLProvider.h>
 #import <ReactAppDependencyProvider/RCTAppDependencyProvider.h>
 
+static NSString *const kGumpMainWindowTitle = @"GUMP - Cull Your Photos";
+
 static void RegisterCustomFonts(void)
 {
   NSMutableSet<NSURL *> *fontURLs = [NSMutableSet set];
@@ -84,8 +86,61 @@ static void RegisterCustomFonts(void)
     }
   }
 
-  [window setTitle:@"GUMP - Cull Your Photos"];
+  [window setTitle:kGumpMainWindowTitle];
+  [window setReleasedWhenClosed:NO];
+  [window setExcludedFromWindowsMenu:YES];
   [window setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
+}
+
+- (void)configureWindowMenu
+{
+  NSMenu *windowMenu = NSApp.windowsMenu;
+  if (windowMenu == nil) {
+    for (NSMenuItem *item in NSApp.mainMenu.itemArray) {
+      if ([item.title isEqualToString:@"Window"]) {
+        windowMenu = item.submenu;
+        break;
+      }
+    }
+  }
+  if (windowMenu == nil) {
+    return;
+  }
+  for (NSMenuItem *item in windowMenu.itemArray) {
+    if (item.action == @selector(showMainWindow:)) {
+      return;
+    }
+  }
+
+  NSMenuItem *showMainWindowItem =
+      [[NSMenuItem alloc] initWithTitle:kGumpMainWindowTitle
+                                 action:@selector(showMainWindow:)
+                          keyEquivalent:@""];
+  showMainWindowItem.target = self;
+  [windowMenu addItem:[NSMenuItem separatorItem]];
+  [windowMenu addItem:showMainWindowItem];
+}
+
+- (void)showMainWindow:(id)sender
+{
+  NSWindow *window = self.window;
+  if (window == nil) {
+    return;
+  }
+  if (window.isMiniaturized) {
+    [window deminiaturize:nil];
+  }
+  [window makeKeyAndOrderFront:nil];
+  [NSApp activate];
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender
+                    hasVisibleWindows:(BOOL)hasVisibleWindows
+{
+  if (!hasVisibleWindows) {
+    [self showMainWindow:nil];
+  }
+  return YES;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification
@@ -100,6 +155,7 @@ static void RegisterCustomFonts(void)
 
   // Sparkle + app-menu update items (prod builds only).
   [GumpUpdateController bootstrap];
+  [self configureWindowMenu];
 
   dispatch_async(dispatch_get_main_queue(), ^{
     [self configureMainWindow];

@@ -51,6 +51,7 @@ def verify_archive(archive):
     require(entitlements.get("com.apple.security.app-sandbox") is True, "App Store archive must enable App Sandbox.")
     for capability in ("com.apple.security.files.user-selected.read-write", "com.apple.security.network.client"):
         require(entitlements.get(capability) is True, "Required file/network sandbox access is missing.")
+    require(entitlements.get("com.apple.security.files.downloads.read-write") is not True, "App Store archive must not request the unused Downloads entitlement.")
     identity = subprocess.run(["codesign", "-dv", str(app)], check=True, capture_output=True, text=True).stderr
     require(re.search(r"^TeamIdentifier=FWQ2YTUNN4$", identity, re.MULTILINE), "Archive is not signed for the Gump company team.")
     require(entitlements.get("com.apple.developer.team-identifier") in (None, "FWQ2YTUNN4"), "Archive team entitlement does not match its signature.")
