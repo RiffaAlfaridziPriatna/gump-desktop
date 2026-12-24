@@ -92,6 +92,7 @@ if "-dv" in sys.argv:
 sys.stdout.buffer.write(plistlib.dumps({
     "com.apple.security.app-sandbox": os.environ.get("NO_SANDBOX") != "1",
     "com.apple.security.files.user-selected.read-write": True,
+    "com.apple.security.files.downloads.read-write": os.environ.get("DOWNLOADS_ENTITLEMENT") == "1",
     "com.apple.security.network.client": True,
 }))
 `,
@@ -236,6 +237,7 @@ if os.environ.get("UNREADABLE_FILE"):
     { SPARKLE_HELPER: 'Installer.xpc' },
     { LINKAGE: '@rpath/Sparkle.framework/Versions/B/Sparkle' },
     { NO_SANDBOX: '1' },
+    { DOWNLOADS_ENTITLEMENT: '1' },
     { SIGNATURE_FAIL: '1' },
     { WRONG_TEAM: '1' },
     { UNREADABLE_FILE: '1' },
